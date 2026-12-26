@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Heard</title>
+<meta name="description" content="A wall of every album you've listened to. The more you love it, the bigger it hangs.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Doto:wght@400..900&family=Barlow:wght@400;600&family=Barlow+Condensed:wght@400;600&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="name" href="#/">Heard</a>
+  <nav aria-label="Main">
+    <a href="#/" data-nav="wall">Wall</a>
+    <a href="#/diary" data-nav="diary">Diary</a>
+    <a href="#/suggestions" data-nav="suggestions">Suggestions<span id="badge" hidden></span></a>
+    <a href="#/people" data-nav="people" id="people-link" hidden>People</a>
+    <a href="#/profile" data-nav="profile">Profile</a>
+  </nav>
+  <button class="btn" id="open-log" type="button">Log an album</button>
+</header>
+<main>
+  <section id="wall-view" hidden>
+    <h1 class="sr">Your wall</h1>
+    <aside id="rack" aria-label="Your stack, most recent on top">
+      <div id="lcd" aria-hidden="true"></div>
+      <ol id="stack"></ol>
+    </aside>
+    <div id="empty"></div>
+    <div id="wall"></div>
+    <footer class="backup">
+      <button class="link" id="invert" type="button" aria-pressed="false">Invert</button>
+      <button class="link" id="mono" type="button" aria-pressed="false">Black and white covers</button>
+      <button class="link" id="tidy" type="button" hidden>Automatic layout</button>
+      <span class="made">made with &lt;3 by Ivana</span>
+      <button class="link" id="export" type="button">Download backup</button>
+      <button class="link" id="import" type="button">Restore backup</button>
+      <input id="import-file" type="file" accept="application/json,.json" hidden>
+    </footer>
+  </section>
+  <section id="page" hidden></section>
+</main>
+<dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+<p id="toast" role="status"></p>
+<script src="config.js"></script>
+<script src="app.js"></script>
+<script src="social.js"></script>
+</body>
+</html>
