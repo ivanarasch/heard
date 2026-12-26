@@ -31,7 +31,15 @@ function h(tag, props, ...kids) {
 
 let state = load();
 
-function blank() { return { version: 1, albums: [], dismissed: [], profile: { name: "", bio: "", photo: "" }, layouts: {} }; }
+function blank() { return { version: 1, albums: [], dismissed: [], profile: { name: "", bio: "", photo: "" }, layouts: {}, share: null }; }
+
+// What other people can see of a log, once there's an account. null means not decided yet, which shares only reviews.
+function shareKinds() {
+  return { when: "Dates and times", place: "Where you listened", doing: "What you were doing", gear: "What you played it on", found: "How you heard about it", review: "Your reviews" };
+}
+function cleanShare(raw) {
+  return raw && typeof raw === "object" ? Object.fromEntries(Object.keys(shareKinds()).map((k) => [k, raw[k] === true])) : null;
+}
 
 function load() {
   try { return clean(JSON.parse(localStorage.getItem(KEY))) || blank(); }
@@ -49,6 +57,7 @@ function clean(raw) {
     title: String(a.title), artist: str(a.artist), year: str(a.year),
     cover: /^(https:\/\/|data:image\/)/.test(a.cover) ? a.cover : "",
     heardBefore: !!a.heardBefore,
+    hidden: !!a.hidden, // only you can see it
     review: str(a.review),
     foundVia: str(a.foundVia),
     recs: Array.isArray(a.recs) ? names(a.recs.filter((n) => typeof n === "string").join(",")) : [],
@@ -64,7 +73,7 @@ function clean(raw) {
   })).filter((a) => a.listens.length);
   const p = raw.profile || {};
   const profile = { name: str(p.name), bio: str(p.bio), photo: /^data:image\/png;base64,/.test(p.photo) ? p.photo : "" };
-  return { version: 1, albums, dismissed: Array.isArray(raw.dismissed) ? raw.dismissed.map(String) : [], profile, layouts: cleanLayouts(raw.layouts, albums) };
+  return { version: 1, albums, dismissed: Array.isArray(raw.dismissed) ? raw.dismissed.map(String) : [], profile, layouts: cleanLayouts(raw.layouts, albums), share: cleanShare(raw.share) };
 }
 
 // Hand-made arrangements, one for wide screens and one for phones. u is the grid unit as a share of
@@ -745,7 +754,8 @@ function albumPage(a) {
           h("button", { class: "btn quiet", type: "button", onclick: () => {
             if (!confirm(`Remove ${a.title} and all its listens from your wall? This can't be undone.`)) return;
             state.albums = state.albums.filter((b) => b !== a); save(); location.hash = "#/"; toast(`${a.title} removed`);
-          } }, "Remove album")))),
+          } }, "Remove album")),
+        hideSection(a))),
     h("div", { class: "cols" },
       h("section", {}, h("h2", {}, "Listens"),
         h("ol", { class: "listens" },
@@ -917,8 +927,8 @@ function pixelPhoto(grey, light) {
 const portrait = (src, alt = "") => src ? h("img", { class: "portrait", src, alt }) : h("div", { class: "portrait" });
 
 function profilePage() {
-  const me = state.profile;
-  if (!me.name) return [h("h1", {}, "Your profile"),
+  const me = state.profile, visiting = guest();
+  if (!me.name && !visiting) return [h("h1", {}, "Your profile"),
     h("p", { class: "lead" }, "Add a name and a photo. The photo turns into black and white pixels by itself."),
     h("p", { style: { marginTop: "1.5rem" } }, h("button", { class: "btn", type: "button", onclick: openProfile }, "Make your profile"))];
   const many = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
@@ -926,13 +936,13 @@ function profilePage() {
   const mean = scored.reduce((n, a) => n + rating(a), 0) / scored.length;
   const reviews = state.albums.filter((a) => a.review.trim());
   return [
-    h("div", { class: "person" }, portrait(me.photo, `Photo of ${me.name}`),
+    visiting ? guestIntro() : h("div", { class: "person" }, portrait(me.photo, `Photo of ${me.name}`),
       h("div", {}, h("h1", {}, me.name), me.bio && h("p", { class: "lead" }, me.bio),
         h("p", { class: "facts" }, [many(state.albums.length, "album"), many(state.albums.reduce((n, a) => n + a.listens.length, 0), "listen"),
           scored.length && `${mean.toFixed(1)} average rating`].filter(Boolean).join(", ")),
         h("button", { class: "btn quiet", type: "button", onclick: openProfile }, "Edit profile"))),
-    h("h2", {}, "Highest rated"),
-    scored.length ? h("div", { class: "picks" }, scored.slice(0, 10).map((a) => h("a", { class: "pick", href: "#/album/" + a.id },
+    (!visiting || scored.length > 0) && h("h2", {}, "Highest rated"),
+    visiting && !scored.length ? null : scored.length ? h("div", { class: "picks" }, scored.slice(0, 10).map((a) => h("a", { class: "pick", href: "#/album/" + a.id },
       cover(a, 250), h("strong", {}, a.title), h("span", {}, a.artist), number(rating(a))))) : h("p", {}, "Albums you rate will show up here."),
     reviews.length > 0 && h("h2", {}, "Reviews"),
     reviews.length > 0 && h("ul", { class: "reviews" }, reviews.reverse().map((a) => h("li", {},
@@ -941,7 +951,7 @@ function profilePage() {
   ].filter(Boolean);
 }
 
-function openProfile() {
+function openProfile(title) { // a click passes its event here, so only text counts as a title
   const me = state.profile;
   let photo = me.photo, grey = null, turn = 0;
   const frame = h("div", {}, portrait(photo));
@@ -964,7 +974,7 @@ function openProfile() {
       grey = next; light.value = 0; draw();
     } catch { err.textContent = "That photo couldn't be opened. Try a JPG or PNG."; }
   } });
-  sheet(me.name ? "Edit profile" : "Make your profile", h("form", { class: "logger", noValidate: true, onsubmit: (e) => {
+  sheet(typeof title === "string" ? title : me.name ? "Edit profile" : "Make your profile", h("form", { class: "logger", noValidate: true, onsubmit: (e) => {
     e.preventDefault();
     if (!name.value.trim()) { err.textContent = "Add your name."; name.focus(); return; }
     const old = state.profile;
@@ -1151,6 +1161,7 @@ function openLog(album, listen = null, remembering = false) {
     toast(entry.thinking ? `${target.title} saved. Rate it when you're ready` : isNew ? `${target.title} is on your wall` : old == null && now != null ? `${target.title} is now rated ${now}` : now > old ? `${target.title} grew from ${old} to ${now}` : now < old ? `${target.title} shrank from ${old} to ${now}` : `Listen added to ${target.title}`);
     if (signedIn() && fresh.length) deliver(target, fresh);
     if (location.hash === "#/" || !location.hash) route(); else location.hash = "#/";
+    if (isNew) askGuest();
   };
 
   sheet(listen ? "Edit this listen" : remembering ? "Your first listen" : album.title,
@@ -1169,11 +1180,12 @@ function openLog(album, listen = null, remembering = false) {
 
 /* ---------- backup ---------- */
 
-$("#export").addEventListener("click", () => {
+$("#export").addEventListener("click", downloadBackup);
+function downloadBackup() {
   const url = URL.createObjectURL(new Blob([JSON.stringify(state, null, 2)], { type: "application/json" }));
   h("a", { href: url, download: `heard-${today()}.json` }).click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-});
+}
 $("#import").addEventListener("click", () => $("#import-file").click());
 $("#import-file").addEventListener("change", async (e) => {
   const file = e.target.files[0];
@@ -1184,6 +1196,7 @@ $("#import-file").addEventListener("change", async (e) => {
   if (!next) return toast("That file isn't a Heard backup.");
   if ((state.albums.length || state.profile.name) && !confirm(`Replace your profile and the ${state.albums.length} albums on your wall with this backup (${next.albums.length} albums)?`)) return;
   const old = state;
+  next.share ||= old.share;
   state = next;
   if (!save()) { state = old; return; }
   tiles.forEach((t) => t.remove()); tiles.clear();
@@ -1197,14 +1210,15 @@ function route() {
   const hash = location.hash || "#/", [, view = "", id] = hash.split("/");
   const moved = hash !== lastHash;
   lastHash = hash;
-  const pages = { diary: diaryPage, suggestions: suggestionsPage, profile: () => [...profilePage(), ...accountSection()], people: () => (online ? peoplePage() : null), u: () => (online ? personPage(id) : null), album: () => byId(id) && albumPage(byId(id)) };
+  const pages = { diary: diaryPage, suggestions: suggestionsPage, profile: () => [...profilePage(), ...accountSection(), ...shareSection()], people: () => (online ? peoplePage() : null), u: () => (online ? personPage(id) : null), album: () => byId(id) && albumPage(byId(id)) };
   const content = pages[view]?.();
   $("#wall-view").hidden = !!content;
   $("#page").hidden = !content;
   $("#page").replaceChildren(...(content || []).flat());
   const current = !content ? "wall" : view === "u" ? "people" : view;
   document.querySelectorAll("[data-nav]").forEach((a) => a.dataset.nav === current ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
-  const name = { diary: "Diary", suggestions: "Suggestions", profile: "Profile", people: "People", u: "@" + id, album: byId(id)?.title }[content ? view : ""];
+  $("#me-link").textContent = guest() ? "Sign up" : "Profile";
+  const name = { diary: "Diary", suggestions: "Suggestions", profile: guest() ? "Sign up" : "Profile", people: "People", u: "@" + id, album: byId(id)?.title }[content ? view : ""];
   document.title = name ? `${name} | Heard` : "Heard";
   if (moved) scrollTo(0, 0);
   if (!content) { $("#wall").offsetWidth; drawWall(!tiles.size && state.albums.length > 1); }

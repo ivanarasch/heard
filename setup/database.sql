@@ -1,7 +1,8 @@
 -- Heard database. Paste all of this into Supabase: SQL Editor, New query, Run. Run it once.
 --
--- Public:  profiles (name, bio, photo, wall arrangement) and albums (rating, review, how many listens).
--- Private: vaults (your whole log: dates, times, places, activities, formats, who told you, who you told).
+-- Public:  profiles (name, bio, photo, wall arrangement) and albums (ratings, reviews, listens).
+--          The site leaves out whatever a person has switched to private, so it never gets there.
+-- Private: vaults (your whole log, including everything you keep private).
 -- Recommendations are seen only by the two people involved.
 
 create table public.profiles (
@@ -28,6 +29,7 @@ create table public.albums (
   thinking boolean not null default false,
   review text not null default '' check (char_length(review) <= 5000),
   listens int not null default 1 check (listens between 1 and 100000),
+  details jsonb not null default '{}' check (length(details::text) <= 1000000),
   primary key (user_id, id)
 );
 create index albums_by_deezer on public.albums (deezer_id);
@@ -112,13 +114,13 @@ begin
 
   delete from public.albums a where a.user_id = me
     and not exists (select 1 from jsonb_array_elements(p_albums) x where x ->> 'id' = a.id);
-  insert into public.albums (user_id, id, deezer_id, artist_id, title, artist, year, cover, rating, thinking, review, listens)
-    select me, x.id, x.deezer_id, x.artist_id, x.title, x.artist, x.year, x.cover, x.rating, x.thinking, x.review, x.listens
+  insert into public.albums (user_id, id, deezer_id, artist_id, title, artist, year, cover, rating, thinking, review, listens, details)
+    select me, x.id, x.deezer_id, x.artist_id, x.title, x.artist, x.year, x.cover, x.rating, x.thinking, x.review, x.listens, coalesce(x.details, '{}')
     from jsonb_to_recordset(p_albums) as x (id text, deezer_id bigint, artist_id bigint, title text, artist text, year text,
-      cover text, rating numeric, thinking boolean, review text, listens int)
+      cover text, rating numeric, thinking boolean, review text, listens int, details jsonb)
   on conflict (user_id, id) do update set deezer_id = excluded.deezer_id, artist_id = excluded.artist_id, title = excluded.title,
     artist = excluded.artist, year = excluded.year, cover = excluded.cover, rating = excluded.rating, thinking = excluded.thinking,
-    review = excluded.review, listens = excluded.listens;
+    review = excluded.review, listens = excluded.listens, details = excluded.details;
   update public.profiles set layouts = p_layouts where id = me;
   return new_rev;
 end $$;

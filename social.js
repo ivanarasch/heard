@@ -9,6 +9,7 @@ const SESSION = "crate-session", SYNC = "crate-sync";
 let session = online ? readJSON(SESSION) : null; // { access, refresh, expires, id, profile }
 let sync = readJSON(SYNC) || { user: null, rev: 0, dirty: false };
 const signedIn = () => !!session?.profile;
+const guest = () => online && !session;
 
 function setSession(s) {
   session = s;
@@ -63,8 +64,22 @@ const PERSON = "id,username,name,bio,photo";
 
 const okCover = (c) => /^https:\/\/[a-z0-9-]+\.dzcdn\.net\//.test(c) || (/^data:image\/jpeg;base64,/.test(c) && c.length <= 300000) ? c : "";
 const albumFacts = (a) => ({ deezer_id: a.deezerId, artist_id: a.artistId, title: a.title.slice(0, 300), artist: a.artist.slice(0, 300), cover: okCover(a.cover) });
-// What other people can see of an album. No dates, places, activities or names.
-const publicAlbum = (a) => ({ id: a.id, ...albumFacts(a), year: a.year.slice(0, 10), rating: rating(a), thinking: !!undecided(a), review: a.review.slice(0, 5000), listens: a.listens.length });
+// What other people can see of an album. Anything switched to private is left out here, so it never reaches the public table.
+function publicAlbum(a) {
+  const s = state.share || { review: true }, cut = (v, on) => (on ? v.slice(0, 300) : "");
+  const details = !state.share ? {} : { found: cut(a.foundVia, s.found), before: a.heardBefore, listens: sorted(a).slice(-500).map((l) => ({
+    rating: l.rating, thinking: l.thinking, date: cut(l.date, s.when), time: cut(l.time, s.when),
+    playedOn: cut(l.playedOn, s.gear), format: cut(l.format, s.gear), place: cut(l.place, s.place), doing: cut(l.doing, s.doing) })) };
+  return { id: a.id, ...albumFacts(a), year: a.year.slice(0, 10), rating: rating(a), thinking: !!undecided(a), review: s.review ? a.review.slice(0, 5000) : "", listens: a.listens.length, details };
+}
+const shown = () => state.albums.filter((a) => !a.hidden);
+// The arrangement lists album ids, so albums kept private have to come out of it too.
+function publicLayouts() {
+  const ids = new Set(shown().map((a) => a.id));
+  return Object.fromEntries(Object.entries(state.layouts).map(([mode, l]) => [mode, { u: l.u,
+    spots: Object.fromEntries(Object.entries(l.spots).filter(([id]) => ids.has(id))),
+    packed: l.packed.split(",").filter((p) => ids.has(p.slice(0, p.lastIndexOf(":")))).join() }]));
+}
 
 // Combines two versions of a log. Nothing logged in either one is lost.
 function combine(base, extra) {
@@ -76,9 +91,12 @@ function combine(base, extra) {
     a.review = b.review || a.review;
     a.foundVia = b.foundVia || a.foundVia;
     a.heardBefore = a.heardBefore && b.heardBefore;
+    a.hidden = a.hidden || b.hidden;
     a.recs = names([...a.recs, ...b.recs].join(","));
   }
   out.dismissed = [...new Set([...out.dismissed, ...extra.dismissed])];
+  // If two devices disagree, the more private choice wins.
+  out.share = out.share && extra.share ? Object.fromEntries(Object.keys(out.share).map((k) => [k, out.share[k] && extra.share[k]])) : out.share || extra.share;
   out.layouts = { ...extra.layouts, ...out.layouts };
   if (!out.profile.name) out.profile = extra.profile;
   return out;
@@ -110,7 +128,7 @@ async function syncNow() {
       if (!sync.dirty) return;
       setSync({ ...sync, dirty: false });
       let rev;
-      try { rev = await call("save_log", { p_data: state, p_base: sync.rev, p_albums: state.albums.map(publicAlbum), p_layouts: state.layouts }); }
+      try { rev = await call("save_log", { p_data: state, p_base: sync.rev, p_albums: shown().map(publicAlbum), p_layouts: publicLayouts() }); }
       catch (e) { setSync({ ...sync, dirty: true }); throw e; }
       if (rev !== -1) { setSync({ ...sync, rev }); if (!sync.dirty) return; } else setSync({ ...sync, dirty: true });
     }
@@ -188,10 +206,13 @@ function openSignup() {
     if ((await table(`profiles?select=id&username=eq.${username}`)).length) return "That username is taken.";
     const r = await request("/auth/v1/signup", { method: "POST", body: { email: email.input.value.trim(), password: pass.input.value } });
     if (!r.access_token) return "Almost there: open the link we emailed you, then log in.";
+    state.share = Object.fromEntries(Object.keys(shareKinds()).map((k) => [k, true]));
+    save();
     setSession(fromAuth(r));
     await makeProfile(username, name.input.value.trim());
     await enter();
-  }, h("p", { class: "note" }, "Anyone can see your wall, ratings, reviews and profile. When, where and how you listened stays private, and so does who told you about an album.")),
+    if (!state.profile.photo) openProfile("Add a photo");
+  }, h("p", { class: "note" }, "Anyone can see your profile and everything you log, including when and where you listened. You can switch things to private in your profile, or keep single albums to yourself. Who you recommend albums to is always private.")),
   h("p", { class: "swap" }, "Have an account? ", h("button", { class: "link", type: "button", onclick: openLogin }, "Log in")));
   user.input.focus();
 }
@@ -225,6 +246,7 @@ async function enter() {
   route();
   toast(`Hi ${session.profile.name}`);
   refreshInbox();
+  askShare();
 }
 
 function openUsername() { // signed up, but the username step never finished
@@ -242,7 +264,7 @@ function openUsername() { // signed up, but the username step never finished
 function forget() {
   setSession(null);
   setSync({ user: null, rev: 0, dirty: false });
-  localStorage.removeItem(KEY); localStorage.removeItem("crate-before-account");
+  localStorage.removeItem(KEY); localStorage.removeItem("crate-before-account"); localStorage.removeItem(GUEST);
   state = blank(); inbox = []; badge();
   location.hash = "#/"; route();
 }
@@ -269,10 +291,33 @@ async function profileSaved() { // called after "Edit profile"
   } catch (e) { toast("Your public profile didn't update. " + explain(e)); }
 }
 
+const accountButtons = () => [h("button", { class: "btn", type: "button", onclick: openSignup }, "Create account"), h("button", { class: "btn quiet", type: "button", onclick: openLogin }, "Log in")];
+
+// The top of the profile page for someone without an account. The account is the profile.
+function guestIntro() {
+  const n = state.albums.length;
+  return h("div", {}, h("h1", {}, "Create your account"),
+    h("p", { class: "lead" }, "Your account is your profile: your name, your photo and your wall. Friends can find you and you can send each other albums."),
+    n > 0 && h("p", { class: "note", style: { marginTop: "1rem" } }, `The ${n === 1 ? "album" : `${n} albums`} you've logged will come with you.`),
+    h("div", { class: "row", style: { marginTop: "1.5rem" } }, accountButtons()));
+}
+
+// After a guest's first album. Asked once.
+const GUEST = "crate-guest";
+function askGuest() {
+  if (!guest() || localStorage.getItem(GUEST)) return;
+  localStorage.setItem(GUEST, "1");
+  sheet("Keep your albums safe", h("p", { class: "note" }, "Right now they're only saved in this browser. If you clear it or switch devices, they're gone."),
+    h("h3", {}, "With an account"), h("p", { class: "note" }, "Your albums are saved for you, on any device. Friends can see your wall and send you albums."),
+    h("div", { class: "row" }, accountButtons()),
+    h("h3", {}, "As a guest"), h("p", { class: "note" }, "Keep logging in this browser, and download a backup now and then. The link is always at the bottom of your wall."),
+    h("div", { class: "row" }, h("button", { class: "btn quiet", type: "button", onclick: () => dialog.close() }, "Continue as guest"),
+      h("button", { class: "link", type: "button", onclick: downloadBackup }, "Download backup")));
+}
+
 function accountSection() {
   if (!online) return [];
-  if (!session) return [h("h2", {}, "Account"), h("p", { class: "lead" }, "With an account, friends can see your wall and you can send each other albums. It also keeps your log safe if you change computers."),
-    h("div", { class: "row", style: { marginTop: "1rem" } }, h("button", { class: "btn", type: "button", onclick: openSignup }, "Create account"), h("button", { class: "btn quiet", type: "button", onclick: openLogin }, "Log in"))];
+  if (!session) return []; // guestIntro covers it
   if (!session.profile) return [h("h2", {}, "Account"), h("button", { class: "btn", type: "button", onclick: openUsername }, "Pick a username")];
   const link = `${location.origin === "null" ? "file://" : location.origin}${location.pathname}#/u/${session.profile.username}`;
   return [h("h2", {}, "Account"), h("p", {}, "You're ", h("strong", {}, "@" + session.profile.username), ". Changes save to your account by themselves."),
@@ -281,6 +326,40 @@ function accountSection() {
       h("button", { class: "btn quiet", type: "button", onclick: async () => { try { await navigator.clipboard.writeText(link); toast("Link copied"); } catch { prompt("Copy this link:", link); } } }, "Copy link"),
       h("button", { class: "btn quiet", type: "button", onclick: logOut }, "Log out"),
       h("button", { class: "link", type: "button", onclick: deleteAccount }, "Delete account"))];
+}
+
+function shareBoxes(share, onchange) {
+  return h("ul", { class: "switches" }, Object.entries(shareKinds()).map(([k, label]) => h("li", {}, h("label", {},
+    h("input", { type: "checkbox", checked: share[k], onchange: (e) => { share[k] = e.target.checked; onchange?.(); } }), label))));
+}
+
+// On your profile: what other people can see.
+function shareSection() {
+  if (!signedIn()) return [];
+  const share = state.share || cleanShare({ review: true }), hidden = state.albums.filter((a) => a.hidden);
+  return [h("h2", {}, "What people can see"),
+    h("p", {}, "Tick what anyone can see. Your ratings always show, and who you recommend albums to never does."),
+    shareBoxes(share, () => { state.share = { ...share }; if (save()) toast("Saved"); }),
+    hidden.length > 0 && h("p", { class: "note" }, "Albums only you can see: ", hidden.flatMap((a, i) => [i ? ", " : "", h("a", { href: "#/album/" + a.id }, a.title)]))].filter(Boolean);
+}
+
+// On your album page: keep one album to yourself.
+function hideSection(a) {
+  return signedIn() && h("label", { class: "hide" }, h("input", { type: "checkbox", checked: a.hidden, onchange: (e) => {
+    a.hidden = e.target.checked;
+    if (save()) toast(a.hidden ? "Only you can see this album" : "Anyone can see this album");
+  } }), "Only I can see this album");
+}
+
+// Accounts from before listens could be shared choose for themselves. Until they do, nothing more is shown.
+function askShare() {
+  if (!signedIn() || state.share || sync.user !== session.id || busy() || localStorage.getItem("crate-asked") === session.id) return;
+  localStorage.setItem("crate-asked", session.id);
+  const share = cleanShare(Object.fromEntries(Object.keys(shareKinds()).map((k) => [k, true])));
+  sheet("Share your whole log?", h("p", { class: "note" }, "Until now, people only saw your ratings and reviews. Untick anything you'd rather keep private. You can change this in your profile whenever you like."),
+    shareBoxes(share), h("div", { class: "row" },
+      h("button", { class: "btn", type: "button", onclick: () => { state.share = share; save(); dialog.close(); route(); toast("Saved"); } }, "Share what's ticked"),
+      h("button", { class: "btn quiet", type: "button", onclick: () => dialog.close() }, "Not now")));
 }
 
 /* ---------- people ---------- */
@@ -312,8 +391,11 @@ function peoplePage() {
 }
 
 // Someone else's album in the shape the rest of the site expects.
-const asAlbum = (r) => ({ id: r.id, deezerId: r.deezer_id, artistId: r.artist_id, title: r.title, artist: r.artist, year: r.year, cover: okCover(r.cover), review: r.review,
-  listens: [{ id: "x", rating: r.rating, thinking: r.thinking, created: 0 }] });
+function asAlbum(r) {
+  const d = r.details || {}, listens = Array.isArray(d.listens) ? d.listens.filter(Boolean).map((l, i) => ({ ...l, id: "x" + i, created: i })) : [];
+  return { id: r.id, deezerId: r.deezer_id, artistId: r.artist_id, title: r.title, artist: r.artist, year: r.year, cover: okCover(r.cover), review: r.review,
+    foundVia: d.found, heardBefore: d.before, listens: listens.length ? listens : [{ id: "x", rating: r.rating, thinking: r.thinking, created: 0 }] };
+}
 
 function personPage(username) {
   username = tidyName(decodeURIComponent(username || ""));
@@ -337,11 +419,15 @@ function personPage(username) {
       } catch (e) { toast(explain(e)); }
     } }, d.blocked ? "Unblock" : "Block");
     const reviews = them.albums.filter((a) => a.review.trim());
+    const latest = them.albums.flatMap((a) => a.listens.filter((l) => l.date).map((l) => ({ a, l }))).sort((x, y) => toDate(y.l) - toDate(x.l)).slice(0, 10);
     return [
       h("div", { class: "person" }, portrait(safePhoto(person.photo), `Photo of ${person.name}`), h("div", {}, h("h1", {}, person.name),
         h("p", { class: "meta" }, "@" + person.username), person.bio && h("p", { class: "lead" }, person.bio),
         h("p", { class: "facts" }, `${many(rows.length, "album")}, ${many(heard, "listen")}`), mine ? h("a", { class: "btn quiet", href: "#/profile" }, "Edit profile") : signedIn() && block)),
       them.albums.length ? theirWall(them, person) : h("p", { class: "msg" }, "Nothing on this wall yet."),
+      latest.length > 0 && h("h2", {}, "Latest listens"),
+      latest.length > 0 && h("ul", { class: "reviews" }, latest.map(({ a, l }) => h("li", {}, cover(a, 96),
+        h("div", {}, h("strong", {}, a.title), a.artist && ` by ${a.artist}`, h("p", {}, when(l)), details(l) && h("p", { class: "meta" }, details(l))), number(l.rating, l.thinking)))),
       reviews.length > 0 && h("h2", {}, "Reviews"),
       reviews.length > 0 && h("ul", { class: "reviews" }, reviews.map((a) => h("li", {}, cover(a, 96),
         h("div", {}, h("strong", {}, a.title), a.artist && ` by ${a.artist}`, h("p", {}, a.review)), number(rating(a), undecided(a))))),
@@ -373,9 +459,13 @@ function theirWall(them, person) {
 
 function openTheirs(a, person) {
   const mine = findLogged(a), { review, listens, ...bare } = a;
+  const rows = sorted(a).map((l, i) => ({ l, i })).filter(({ l }) => listens.length > 1 || l.date || details(l));
   sheet(a.title, h("p", { class: "meta", style: { margin: "-1rem 0 1.25rem" } }, [a.artist, a.year].filter(Boolean).join(", ")),
     h("div", { class: "theirs" }, cover(a, 300), h("div", {},
       h("p", { class: "lab" }, person.name), number(rating(a), undecided(a)), review && h("p", { class: "said" }, review),
+      rows.length > 0 && h("ul", { class: "heard" }, rows.map(({ l, i }) => h("li", {}, h("strong", {}, `${listenName(a, i)}: ${l.rating ?? noRating(l.thinking)}`),
+        l.date && h("p", {}, when(l)), details(l) && h("p", { class: "meta" }, details(l))))),
+      a.foundVia && h("p", { class: "said" }, `Heard about it from: ${a.foundVia}`),
       mine && h("p", { class: "lab" }, "You"), mine && number(rating(mine), undecided(mine)),
       h("div", { class: "row" }, mine
         ? h("a", { class: "btn", href: "#/album/" + mine.id, onclick: () => dialog.close() }, "Open on your wall")
@@ -484,6 +574,7 @@ if (online) {
     try { if (!session.profile && !(await loadMe())) return; } catch { return; }
     if (sync.user === session.id && !sync.dirty && !working) { try { await pull(); } catch (e) { console.warn(e.message); } } else await syncNow();
     refreshInbox();
+    askShare();
   };
   wake();
   let last = Date.now();
