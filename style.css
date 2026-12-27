@@ -36,9 +36,13 @@ nav a:hover, nav a[aria-current] { background: var(--ink); color: var(--paper); 
 .link:hover { background: var(--ink); color: var(--paper); }
 
 /* wall + stack */
-#wall-view { flex: 1; display: grid; grid-template-columns: 19rem minmax(0, 1fr); grid-template-rows: 1fr auto; }
-#wall-view.none { grid-template-columns: minmax(0, 1fr); }
-#rack { grid-row: 1 / 3; border-right: 1px solid var(--ink); position: sticky; top: 0; height: calc(100dvh - 3.7rem); display: flex; flex-direction: column; }
+#wall-view { flex: 1; display: grid; grid-template-columns: 19rem minmax(0, 1fr); grid-template-rows: auto 1fr auto; }
+#wall-view.none { grid-template-columns: minmax(0, 1fr); grid-template-rows: 1fr auto; }
+#find { display: flex; align-items: center; gap: .5rem 1rem; padding: 1rem 1.5rem 0; }
+#find input { flex: 0 1 20rem; min-width: 0; }
+#find-n { font: 800 1.15rem/1.2 var(--display); }
+#find-n:empty { margin-left: -1rem; } /* no gap beside the box when there is nothing to say */
+#rack { grid-row: 1 / 4; border-right: 1px solid var(--ink); position: sticky; top: 0; height: calc(100dvh - 3.7rem); display: flex; flex-direction: column; }
 #lcd { background: #000; color: #fff; padding: 1rem 1.25rem; height: 8.5rem; flex: none; font: 800 1.3rem/1.2 var(--display); overflow: hidden; }
 [data-invert] #lcd { border-bottom: 1px solid #fff; }
 #lcd span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -57,6 +61,8 @@ nav a:hover, nav a[aria-current] { background: var(--ink); color: var(--paper); 
 .spine:hover, .spine:focus-visible { translate: 1rem 0; }
 
 #wall { position: relative; margin: 1.5rem; }
+#wall, .their-wall { isolation: isolate; } /* growing covers stay under messages */
+#wall, .their-wall, .tile { touch-action: pan-y pinch-zoom; } /* sideways slides move the zoom, up and down scrolls */
 .tile { position: absolute; padding: 2px; transition: left .7s var(--slide), top .7s var(--slide), width .7s var(--slide), height .7s var(--slide), opacity .4s, scale .7s var(--slide); }
 .tile.new { opacity: 0; scale: .3; }
 .tile { -webkit-touch-callout: none; user-select: none; }
@@ -209,6 +215,12 @@ legend, .lab { font-weight: 600; padding: 0; margin-bottom: .5rem; display: bloc
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; margin-top: .75rem; }
 .err { font-weight: 600; margin-bottom: 1rem; }
 .err:empty { display: none; }
+/* Name of the cover under a finger. At the top, because the hand hides the bottom. */
+#peek { position: fixed; inset: 0 0 auto; z-index: 8; display: flex; align-items: center; gap: .9rem; background: #000; color: #fff; border-bottom: 1px solid #fff; padding: calc(.7rem + env(safe-area-inset-top)) 1rem .7rem; font: 800 1.15rem/1.2 var(--display); translate: 0 -101%; transition: translate .22s var(--slide); pointer-events: none; }
+#peek.on { translate: 0 0; }
+#peek b { font: 900 2.4rem/1 var(--display); min-width: 2.6rem; text-align: center; }
+#peek > span { min-width: 0; }
+#peek span span, #peek strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 800; }
 #toast { position: fixed; right: 1rem; bottom: 1rem; z-index: 9; background: var(--ink); color: var(--paper); padding: .7rem 1.1rem; font: 800 1.15rem/1.2 var(--display); opacity: 0; transition: opacity .2s; pointer-events: none; max-width: calc(100vw - 2rem); }
 #toast.on { opacity: 1; }
 
@@ -221,6 +233,8 @@ legend, .lab { font-weight: 600; padding: 0; margin-bottom: .5rem; display: bloc
   #wall-view, .blank, .album, .cols, .person { grid-template-columns: minmax(0, 1fr); }
   #wall-view { grid-template-rows: auto; align-content: start; }
   #wall { margin: .75rem .5rem; }
+  #find { padding: .75rem .5rem 0; flex-wrap: wrap; }
+  #find input { flex: 1 1 11rem; }
   #rack { grid-row: auto; position: static; height: auto; border: 0; order: 2; }
   #lcd { display: none; }
   #stack { overflow: visible; }

@@ -403,21 +403,41 @@ function arrangeByHand(albums, layout, W, own = true) {
   return { spots, height: Math.max(...spots.map((p) => p.top + p.size)) };
 }
 
+/* Searching the wall: only the matching covers stay, closed up together. The saved arrangement isn't touched. */
+let query = "";
+const plain = (t) => t.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+const matches = (a) => { const text = plain(`${a.title} ${a.artist}`); return plain(query).split(/\s+/).every((w) => text.includes(w)); };
+const shownAlbums = () => (query ? state.albums.filter(matches) : state.albums);
+function search(text) {
+  query = text.trim();
+  if ($("#find-q").value.trim() !== query) $("#find-q").value = query;
+  sweeping = 0; clearTimeout(restTimer); zoomOut(); peek(null);
+  drawWall();
+  const n = shownAlbums().length;
+  $("#find-n").textContent = !query ? "" : n ? `${n} album${n === 1 ? "" : "s"}` : "Nothing on your wall matches";
+}
+$("#find-q").addEventListener("input", (e) => search(e.target.value));
+$("#find").addEventListener("submit", (e) => { e.preventDefault(); $("#find-q").blur(); }); // puts a phone's keyboard away
+const wallRoom = () => Math.max(360, innerHeight - 160 - $("#find").offsetHeight);
+
 function drawWall(still = false) {
   const wall = $("#wall"), none = !state.albums.length;
   wall.hidden = none;
   $("#empty").hidden = !none;
   for (const [id, el] of tiles) if (!byId(id)) { el.remove(); tiles.delete(id); }
-  $("#rack").hidden = $("#mono").hidden = none;
+  $("#rack").hidden = $("#mono").hidden = $("#find").hidden = none;
   $("#wall-view").classList.toggle("none", none);
   $("#export").hidden = none;
   if (none) return drawEmpty();
   $("#empty").replaceChildren();
   drawStack();
 
-  const albums = state.albums.map((a) => ({ a, r: rating(a) })).sort((x, y) => y.r - x.r);
-  const W = wall.clientWidth, H = Math.max(360, innerHeight - 160);
-  const byHand = state.layouts[layoutMode(W)];
+  const albums = shownAlbums().map((a) => ({ a, r: rating(a) })).sort((x, y) => y.r - x.r);
+  const W = wall.clientWidth, H = wallRoom();
+  const kept = new Set(albums.map(({ a }) => a.id));
+  for (const [id, el] of tiles) { el.hidden = !kept.has(id); if (el.hidden) { el.spot = null; el.style.transform = ""; } }
+  if (!albums.length) { wall.style.height = "0px"; wall.style.marginTop = ""; $("#tidy").hidden = true; return; }
+  const byHand = !query && state.layouts[layoutMode(W)];
   let plan = null;
   if (byHand) try { plan = arrangeByHand(albums, byHand, W); } catch (e) { console.error(e); } // never leave the wall blank
   const { height, spots } = plan || arrange(albums.map((x) => span(x.r)), W, H);
@@ -445,6 +465,7 @@ function drawWall(still = false) {
     if (el.dataset.px !== String(px)) { el.replaceChildren(cover(a, px)); el.dataset.px = px; }
     el.setAttribute("aria-label", `${a.title} by ${a.artist || "unknown artist"}, ${r == null ? "not rated" : "rated " + r}${undecided(a) ? ", still thinking about the rating" : ""}`);
     el.dataset.id = a.id;
+    el.album = a;
     el.classList.toggle("undecided", !!undecided(a));
     wall.append(el); // keeps keyboard order the same as rating order
   });
@@ -465,7 +486,7 @@ function drawEmpty() {
 // Every album as a spine, most recently played on top. Each sits a little off, like a real pile.
 function drawStack() {
   const latest = (a) => { const l = sorted(a).at(-1); return l.date ? l.date + (l.time || "12:00") : ""; };
-  const pile = [...state.albums].sort((a, b) => (latest(a) < latest(b) ? 1 : latest(a) > latest(b) ? -1 : 0));
+  const pile = [...shownAlbums()].sort((a, b) => (latest(a) < latest(b) ? 1 : latest(a) > latest(b) ? -1 : 0));
   $("#stack").replaceChildren(...pile.map((a) => {
     const kind = lastFormat(a) === "Vinyl" ? "vinyl" : "case";
     const nudge = [...a.id].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 997, 7) % 13 - 6;
@@ -478,15 +499,15 @@ function drawStack() {
 }
 
 function lcd(a) {
-  const listens = state.albums.reduce((n, x) => n + x.listens.length, 0), many = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+  const all = shownAlbums(), listens = all.reduce((n, x) => n + x.listens.length, 0), many = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
   $("#lcd").replaceChildren(...(a
     ? [h("b", {}, String(rating(a) ?? noRating(undecided(a)))), h("span", {}, a.title), h("span", {}, a.artist)]
-    : [h("b", {}, String(state.albums.length)), h("span", {}, state.albums.length === 1 ? "album" : "albums"), h("span", {}, many(listens, "listen"))]));
+    : [h("b", {}, String(all.length)), h("span", {}, all.length === 1 ? "album" : "albums"), h("span", {}, many(listens, "listen"))]));
 }
 
 // Like the Mac Dock: covers swell as the cursor nears them and their neighbours make room.
 // Worked out from resting positions, so the growing covers can't make each other jitter.
-const zoom = { x: 0, y: 0, toX: 0, toY: 0, on: 0, toOn: 0, frame: 0, tiles };
+const zoom = { x: 0, y: 0, toX: 0, toY: 0, on: 0, toOn: 0, frame: 0, tiles, narrow: 0 };
 
 function zoomTo(x, y, set = tiles) {
   if (calm.matches) return;
@@ -509,12 +530,17 @@ function zoomStep() {
   for (const el of zoom.tiles.values()) {
     if (!el.spot || el === drag?.el) continue;
     const { left, top, size } = el.spot, dx = left + size / 2 - zoom.x, dy = top + size / 2 - zoom.y, d = Math.hypot(dx, dy);
-    const near = d / (size / 2 + 70), wide = d / (size / 2 + 170);
+    const near = d / (size / 2 + (zoom.narrow ? 52 : 70)), wide = d / (size / 2 + 170);
     if (wide >= 1 || !zoom.on) { if (el.style.transform) { el.style.transform = ""; el.style.zIndex = el.rest; } continue; }
     const swell = near < 1 ? (1 + Math.cos(Math.PI * near)) / 2 * zoom.on : 0;
     const push = 24 * Math.sin(Math.PI * wide) * zoom.on / (d || 1);
-    const most = clamp(190 / size, 1.16, 3); // small covers grow the most, enough to see them
-    el.style.transform = `translate(${(dx * push).toFixed(2)}px, ${(dy * push).toFixed(2)}px) scale(${(1 + (most - 1) * swell).toFixed(4)})`;
+    const most = zoom.narrow ? clamp(220 / size, 1.25, 4.5) : clamp(190 / size, 1.16, 3), scale = 1 + (most - 1) * swell; // small covers grow the most, enough to see them
+    let moveX = dx * push;
+    if (zoom.narrow) { // on a phone, covers lean in from the edge instead of being cut off
+      const half = size * scale / 2, mid = left + size / 2, W = zoom.narrow;
+      moveX = (half * 2 > W ? W / 2 : clamp(mid + moveX, half, W - half)) - mid;
+    }
+    el.style.transform = `translate(${moveX.toFixed(2)}px, ${(dy * push).toFixed(2)}px) scale(${scale.toFixed(4)})`;
     el.style.zIndex = Math.round(swell * 100) + el.rest;
   }
   zoom.frame = settled ? 0 : requestAnimationFrame(zoomStep);
@@ -523,9 +549,99 @@ function dockZoom(wall, set) {
   wall.addEventListener("pointermove", (e) => {
     if (e.pointerType === "touch" || drag) return;
     const box = wall.getBoundingClientRect();
+    zoom.narrow = 0;
     zoomTo(e.clientX - box.left, e.clientY - box.top, set);
   });
-  wall.addEventListener("pointerleave", zoomOut);
+  wall.addEventListener("pointerleave", (e) => { if (e.pointerType !== "touch") zoomOut(); });
+  touchZoom(wall, set);
+}
+
+/* The same zoom for phones, where nothing can hover. Sliding a finger sideways moves it around the wall, and
+   scrolling makes it travel down the wall. Up and down still scrolls, a tap still opens, holding still drags. */
+let glide = null, restTimer, sweeping = 0;
+const SLID = "heard-slid";
+const coarse = matchMedia("(hover: none)");
+
+function peek(el) {
+  const tip = $("#peek"), a = el?.album;
+  tip.classList.toggle("on", !!a);
+  if (!a || tip.album === a) return;
+  tip.album = a;
+  tip.replaceChildren(h("b", {}, String(rating(a) ?? (undecided(a) ? "?" : "–"))), h("span", {}, h("strong", {}, a.title), h("span", {}, a.artist)));
+}
+function rest(wait) {
+  clearTimeout(restTimer);
+  restTimer = setTimeout(() => { zoomOut(); peek(null); }, wait);
+}
+function lens(wall, set, x, y) {
+  clearTimeout(restTimer);
+  zoom.narrow = wall.clientWidth;
+  zoomTo(x, y, set);
+}
+function touchZoom(wall, set) {
+  const at = (e) => { const box = wall.getBoundingClientRect(); return [e.clientX - box.left, e.clientY - box.top]; };
+  const under = (x, y) => [...set.values()].find((t) => t.spot && x >= t.spot.left && x < t.spot.left + t.spot.size && y >= t.spot.top && y < t.spot.top + t.spot.size);
+  wall.addEventListener("pointerdown", (e) => {
+    if (e.pointerType !== "touch" || !e.isPrimary || drag) return;
+    sweeping = 0;
+    glide = { id: e.pointerId, wall, x: e.clientX, y: e.clientY, on: false };
+    lens(wall, set, ...at(e));
+  });
+  wall.addEventListener("pointermove", (e) => {
+    if (!glide || glide.wall !== wall || e.pointerId !== glide.id || drag) return;
+    if (!glide.on && Math.hypot(e.clientX - glide.x, e.clientY - glide.y) < 6) return;
+    if (!glide.on) { glide.on = true; try { localStorage.setItem(SLID, "1"); } catch { /* the tip may show again */ } }
+    const [x, y] = at(e), el = under(x, y);
+    lens(wall, set, x, y);
+    if (el && el !== glide.el) { glide.el = el; peek(el); navigator.vibrate?.(4); }
+  });
+  // Stays a moment after letting go, so what was under the finger can be seen and tapped.
+  const end = (e) => {
+    if (!glide || glide.wall !== wall || e.pointerId !== glide.id) return;
+    rest(e.type === "pointerup" && glide.on ? 1800 : 350);
+    glide = null;
+  };
+  wall.addEventListener("pointerup", end);
+  wall.addEventListener("pointercancel", end);
+  wall.addEventListener("touchmove", (e) => { if (glide?.on && e.cancelable) e.preventDefault(); }, { passive: false });
+  let last = scrollY;
+  const scrolled = () => {
+    if (!wall.isConnected) return removeEventListener("scroll", scrolled);
+    const moved = Math.abs(scrollY - last);
+    last = scrollY;
+    if (!coarse.matches || !moved || drag || glide?.on || dialog.open || !wall.clientWidth) return;
+    const box = wall.getBoundingClientRect(), end = box.top + scrollY + box.height - innerHeight / 2;
+    if (box.bottom < 0 || end <= 0) return;
+    sweeping = 0;
+    lens(wall, set, ...path(wall, clamp(scrollY / end, 0, 1)));
+    peek(null);
+    rest(450);
+  };
+  addEventListener("scroll", scrolled, { passive: true });
+}
+// Down the wall, swaying from side to side so the outer covers get their turn.
+const path = (wall, p) => {
+  const y = p * wall.clientHeight;
+  return [wall.clientWidth * (.5 + .34 * Math.sin(y / 150)), y];
+};
+// The first time a phone shows the wall, the zoom runs over it once by itself.
+let swept = false;
+function sweep() {
+  const wall = $("#wall");
+  if (swept || !coarse.matches || calm.matches || tiles.size < 3) return;
+  swept = true;
+  const start = performance.now() + 700, me = sweeping = start, long = 1900;
+  requestAnimationFrame(function step(now) {
+    if (sweeping !== me || drag || dialog.open || !wall.clientWidth) { if (sweeping === me) { sweeping = 0; rest(0); } return; }
+    const p = (now - start) / long, seen = Math.min(1, (innerHeight - wall.getBoundingClientRect().top) / wall.clientHeight);
+    if (p >= 0) lens(wall, tiles, ...path(wall, clamp(p, 0, 1) * seen));
+    if (p < 1) return requestAnimationFrame(step);
+    sweeping = 0;
+    rest(250);
+    let slid = false;
+    try { slid = localStorage.getItem(SLID); } catch { /* show it */ }
+    if (!slid) toast("Slide sideways across the covers");
+  });
 }
 dockZoom($("#wall"), tiles);
 
@@ -564,6 +680,7 @@ function startDrag() {
   drag = { el, layout, x: press.nowX, y: press.nowY, offX: x - box.left - el.spot.left, offY: y - box.top - el.spot.top,
     homes: new Map([...tiles.values()].map((t) => [t, t.spot])), stillX: x, stillY: y, stillAt: 0, previewed: false };
   press = null;
+  glide = null; clearTimeout(restTimer); peek(null);
   zoomOut();
   el.classList.add("held");
   el.style.transform = "scale(1.06)";
@@ -597,7 +714,7 @@ function previewRoom() {
   const low = Math.min(0, drag.el.spot.top), rects = all.map((t) => ({ x: at(t).left, y: at(t).top - low, s: at(t).size }));
   const next = cluster(rects, all.indexOf(drag.el), $("#wall").clientWidth), height = Math.max(...next.map((q) => q.y + q.s));
   // Where the closed-up wall will sit once dropped, seen from where the wall is now.
-  const H = Math.max(360, innerHeight - 160), now = parseFloat(getComputedStyle($("#wall")).marginTop);
+  const H = wallRoom(), now = parseFloat(getComputedStyle($("#wall")).marginTop);
   const shift = (H - height > 48 ? (H - height) / 2 : parseFloat(getComputedStyle($("#wall")).marginLeft) * (innerWidth <= 860 ? 1.5 : 1)) - now;
   next.forEach((q, i) => {
     if (all[i] === drag.el) return;
@@ -632,7 +749,7 @@ function endDrag() {
 
 $("#wall").addEventListener("pointerdown", (e) => {
   const el = e.target.closest(".tile");
-  if (!el || e.button || drag || !e.isPrimary) return;
+  if (!el || e.button || drag || !e.isPrimary || query) return; // no rearranging search results
   press = { el, id: e.pointerId, x: e.clientX, y: e.clientY, nowX: e.clientX, nowY: e.clientY, touch: e.pointerType === "touch" };
   if (press.touch) press.timer = setTimeout(() => { if (press) { navigator.vibrate?.(15); startDrag(); } }, 350);
 });
@@ -653,7 +770,7 @@ $("#wall").addEventListener("click", (e) => { if (dropped) { e.preventDefault();
 // Shift and an arrow key moves the focused cover.
 $("#wall").addEventListener("keydown", (e) => {
   const by = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key], el = e.target.closest(".tile");
-  if (!by || !e.shiftKey || !el) return;
+  if (!by || !e.shiftKey || !el || query) return;
   e.preventDefault();
   const layout = takeOver(), W = $("#wall").clientWidth, step = layout.u * W;
   el.spot = { ...el.spot, left: clamp(el.spot.left + by[0] * step, 0, W - el.spot.size), top: el.spot.top + by[1] * step };
@@ -983,7 +1100,7 @@ function openProfile(title) { // a click passes its event here, so only text cou
     profileSaved();
     dialog.close(); route();
   } },
-    h("div", { class: "photo" }, frame, h("div", {}, lightBox, h("div", { class: "row" },
+    h("div", { class: "photo" }, frame, h("div", {}, h("p", { class: "lab" }, "Photo (optional)"), lightBox, h("div", { class: "row" },
       h("button", { class: "btn quiet", type: "button", onclick: () => file.click() }, "Choose a photo"), remove), file)),
     h("div", {}, h("fieldset", {}, h("label", { class: "lab", htmlFor: "pn" }, "Name"), name),
       h("fieldset", {}, h("label", { class: "lab", htmlFor: "pb" }, "About you (optional)"), bio),
@@ -1059,7 +1176,7 @@ async function shrink(file) {
 }
 
 function radios(name, legend, options, value, onchange) {
-  return h("fieldset", {}, h("legend", {}, legend), h("div", { class: "chips" }, options.map(([v, label]) =>
+  return h("fieldset", {}, h("legend", {}, `${legend} (optional)`), h("div", { class: "chips" }, options.map(([v, label]) =>
     h("label", {}, h("input", { type: "radio", name, value: v, checked: v === value, onchange: () => onchange?.(v) }), h("span", {}, label)))));
 }
 
@@ -1073,7 +1190,7 @@ function choice(name, legend, base, field, value, hint = "Something else") {
     boxes.forEach((b) => { if (b !== e.target) b.checked = false; }); other.value = "";
   } }));
   other.addEventListener("input", () => { if (other.value.trim()) boxes.forEach((b) => (b.checked = false)); });
-  const el = h("fieldset", {}, h("legend", {}, legend), h("div", { class: "chips" }, boxes.map((b) => h("label", {}, b, h("span", {}, b.value)))), other);
+  const el = h("fieldset", {}, h("legend", {}, `${legend} (optional)`), h("div", { class: "chips" }, boxes.map((b) => h("label", {}, b, h("span", {}, b.value)))), other);
   return { el, get: () => boxes.find((b) => b.checked)?.value || other.value.trim() };
 }
 
@@ -1130,14 +1247,14 @@ function openLog(album, listen = null, remembering = false) {
   const submit = (e) => {
     e.preventDefault();
     err.textContent = "";
-    if (mode === "then" && (!date.value || date.value > today())) {
-      err.textContent = date.value ? "That date is in the future." : "Pick a date, or choose \"I don't remember\".";
+    if (mode === "then" && date.value > today()) {
+      err.textContent = "That date is in the future.";
       date.focus(); return;
     }
     const entry = {
       id: listen?.id || uid(), created: listen?.created || Date.now(), rating: r, thinking: later.checked,
       date: mode === "now" ? today() : mode === "then" ? date.value : "",
-      time: mode === "now" ? nowTime() : mode === "then" ? time.value : "",
+      time: mode === "now" ? nowTime() : mode === "then" && date.value ? time.value : "",
       playedOn: playedOn.get(), format: format.get(), place: place.get(), doing: doing.get(),
     };
     const undo = JSON.stringify(state);
@@ -1154,6 +1271,7 @@ function openLog(album, listen = null, remembering = false) {
     target.listens = listen ? target.listens.map((l) => (l.id === listen.id ? entry : l)) : [...target.listens, entry];
     if (!save()) { state = JSON.parse(undo); return; }
     dialog.close();
+    if (query && !matches(target)) { query = $("#find-q").value = ""; $("#find-n").textContent = ""; } // don't hide what was just logged
     if (isNew && target.deezerId && !target.year) deezer(`album/${target.deezerId}`).then((d) => { target.year = (d.release_date || "").slice(0, 4); save(); }, () => {});
     if (listen && signedIn() && fresh.length) deliver(target, fresh);
     if (listen) { route(); toast(listen.thinking && r != null ? `${target.title} is now rated ${rating(target)}` : "Listen updated"); return; }
@@ -1221,7 +1339,7 @@ function route() {
   const name = { diary: "Diary", suggestions: "Suggestions", profile: guest() ? "Sign up" : "Profile", people: "People", u: "@" + id, album: byId(id)?.title }[content ? view : ""];
   document.title = name ? `${name} | Heard` : "Heard";
   if (moved) scrollTo(0, 0);
-  if (!content) { $("#wall").offsetWidth; drawWall(!tiles.size && state.albums.length > 1); }
+  if (!content) { $("#wall").offsetWidth; drawWall(!tiles.size && state.albums.length > 1); sweep(); } else { clearTimeout(restTimer); zoomOut(); peek(null); }
 }
 
 addEventListener("hashchange", route);

@@ -165,6 +165,13 @@ async function pull() {
 /* ---------- accounts ---------- */
 
 const field = (id, label, props) => { const input = h("input", { id, class: "text", ...props }); return { input, el: h("fieldset", {}, h("label", { class: "lab", htmlFor: id }, label), input) }; };
+// A password box with a way to check what you typed.
+function passField(label, autocomplete) {
+  const f = field("ap", label, { type: "password", autocomplete });
+  const show = h("button", { class: "link", type: "button", onclick: () => { const on = f.input.type === "password"; f.input.type = on ? "text" : "password"; show.textContent = on ? "Hide password" : "Show password"; } }, "Show password");
+  f.el.append(h("p", { class: "small", style: { marginTop: ".4rem" } }, show));
+  return f;
+}
 const tidyName = (v) => v.trim().replace(/^@+/, "").toLowerCase();
 const USERNAME = /^[a-z0-9_]{3,20}$/;
 const usernameField = () => field("au", "Username (letters, numbers and _)", { type: "text", maxLength: 21, autocomplete: "username", autocapitalize: "none", spellcheck: false });
@@ -178,8 +185,11 @@ function explain(e) {
     email_address_invalid: "That email address doesn't look right.",
     validation_failed: "That email address doesn't look right.",
     email_not_confirmed: "Open the link in the email we sent you first, then log in.",
+    same_password: "That's already your password. Pick a different one.",
+    reauthentication_needed: "Log out and in again first, then change it.",
+    email_address_not_authorized: "Password emails don't reach everyone yet. Ask Ivana to help you get back in.",
     over_request_rate_limit: "Too many tries. Wait a few minutes.",
-    over_email_send_rate_limit: "Too many sign-ups right now. Try again in an hour.",
+    over_email_send_rate_limit: "Too many emails right now. Try again in an hour.",
     23505: "That username is taken.",
   }[e.code] || (e instanceof TypeError ? "Couldn't reach Heard. Check your connection." : e.message);
 }
@@ -197,7 +207,7 @@ function form(button, fields, submit, ...after) {
 
 function openSignup() {
   const user = usernameField(), name = field("an", "Name", { type: "text", maxLength: 40, value: state.profile.name, autocomplete: "name" });
-  const email = field("ae", "Email (never shown)", { type: "email", autocomplete: "email" }), pass = field("ap", "Password", { type: "password", autocomplete: "new-password" });
+  const email = field("ae", "Email (never shown)", { type: "email", autocomplete: "email" }), pass = passField("Password (at least 8 characters)", "new-password");
   sheet("Create your account", form("Create account", [user, name, email, pass], async () => {
     const username = tidyName(user.input.value);
     if (!USERNAME.test(username)) return "Usernames are 3 to 20 letters, numbers or _.";
@@ -218,12 +228,50 @@ function openSignup() {
 }
 
 function openLogin() {
-  const email = field("ae", "Email", { type: "email", autocomplete: "email" }), pass = field("ap", "Password", { type: "password", autocomplete: "current-password" });
+  const email = field("ae", "Email", { type: "email", autocomplete: "email" }), pass = passField("Password", "current-password");
   sheet("Log in", form("Log in", [email, pass], async () => {
     setSession(fromAuth(await request("/auth/v1/token?grant_type=password", { method: "POST", body: { email: email.input.value.trim(), password: pass.input.value } })));
     await enter();
-  }), h("p", { class: "swap" }, "New here? ", h("button", { class: "link", type: "button", onclick: openSignup }, "Create an account")));
+  }), h("p", { class: "swap" }, h("button", { class: "link", type: "button", onclick: () => openForgot(email.input.value) }, "Forgot password?")),
+  h("p", { class: "swap" }, "New here? ", h("button", { class: "link", type: "button", onclick: openSignup }, "Create an account")));
   email.input.focus();
+}
+
+function openForgot(known = "") {
+  const email = field("ae", "Email", { type: "email", autocomplete: "email", value: known });
+  sheet("Forgot password", form("Email me a link", [email], async () => {
+    const to = email.input.value.trim();
+    if (!to) return "Add the email you signed up with.";
+    await request("/auth/v1/recover?redirect_to=" + encodeURIComponent(location.origin + location.pathname), { method: "POST", body: { email: to } });
+    sheet("Check your email", h("p", { class: "note" }, `If ${to} has an account, a link to pick a new password is on its way. Look in spam too, and open the newest email.`));
+  }, h("p", { class: "note" }, "We'll send a link to pick a new password. Your albums stay as they are.")),
+  h("p", { class: "swap" }, h("button", { class: "link", type: "button", onclick: openLogin }, "Back to log in")));
+  email.input.focus();
+}
+
+// Used from the emailed link (back holds its tokens) and from the profile page.
+function openNewPassword(back, email) {
+  const pass = passField("New password (at least 8 characters)", "new-password");
+  sheet(back ? "Pick a new password" : "Change password", form("Save password", [pass], async () => {
+    if (pass.input.value.length < 8) return "Use at least 8 characters for your password.";
+    const user = await request("/auth/v1/user", { method: "PUT", body: { password: pass.input.value }, token: back ? back.access : await freshToken() });
+    if (!back) { dialog.close(); toast("Password changed"); return; }
+    setSession({ ...back, id: user.id, profile: null });
+    await enter();
+  }, email && h("p", { class: "note" }, "For ", h("strong", {}, email))));
+  pass.input.focus();
+}
+
+// Someone arriving from a password email: the link puts its tokens, or what went wrong, after the #.
+async function fromEmail() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  if (!p.has("access_token") && !p.has("error_code")) return;
+  history.replaceState(null, "", location.pathname + location.search + "#/"); // keep the tokens out of the address bar and history
+  const expired = () => { openForgot(); dialog.querySelector(".err").textContent = "That link has expired or was already used. Get a new one."; };
+  if (p.get("type") !== "recovery") { if (p.has("error_code")) expired(); return; }
+  const back = { access: p.get("access_token"), refresh: p.get("refresh_token"), expires: Date.now() + (Number(p.get("expires_in")) || 3600) * 1000 };
+  try { openNewPassword(back, (await request("/auth/v1/user", { token: back.access })).email); }
+  catch (e) { if (e instanceof TypeError) toast(explain(e)); else expired(); }
 }
 
 async function makeProfile(username, name) {
@@ -324,6 +372,7 @@ function accountSection() {
     h("div", { class: "row", style: { marginTop: "1rem" } },
       h("a", { class: "btn quiet", href: "#/u/" + session.profile.username }, "See your public wall"),
       h("button", { class: "btn quiet", type: "button", onclick: async () => { try { await navigator.clipboard.writeText(link); toast("Link copied"); } catch { prompt("Copy this link:", link); } } }, "Copy link"),
+      h("button", { class: "btn quiet", type: "button", onclick: () => openNewPassword() }, "Change password"),
       h("button", { class: "btn quiet", type: "button", onclick: logOut }, "Log out"),
       h("button", { class: "link", type: "button", onclick: deleteAccount }, "Delete account"))];
 }
@@ -441,6 +490,7 @@ function theirWall(them, person) {
   for (const { a, r } of albums) {
     const el = h("button", { class: "tile", type: "button", "aria-label": `${a.title} by ${a.artist || "unknown artist"}, ${r == null ? "not rated" : "rated " + r}`, onclick: () => openTheirs(a, person) }, cover(a, 500));
     if (undecided(a)) el.classList.add("undecided");
+    el.album = a;
     set.set(a.id, el); wall.append(el);
   }
   let width = 0;
@@ -567,6 +617,7 @@ function inboxSection() {
 /* ---------- start ---------- */
 
 $("#people-link").hidden = !online;
+if (online) { fromEmail(); addEventListener("hashchange", fromEmail); }
 route();
 if (online) {
   const wake = async () => {

@@ -29,6 +29,10 @@
       <div id="lcd" aria-hidden="true"></div>
       <ol id="stack"></ol>
     </aside>
+    <form id="find" role="search" hidden>
+      <input type="search" id="find-q" placeholder="Search your wall" aria-label="Search your wall by artist or album" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search">
+      <span id="find-n" role="status"></span>
+    </form>
     <div id="empty"></div>
     <div id="wall"></div>
     <footer class="backup">
@@ -44,6 +48,7 @@
   <section id="page" hidden></section>
 </main>
 <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+<div id="peek" aria-hidden="true"></div>
 <p id="toast" role="status"></p>
 <script src="config.js"></script>
 <script src="app.js"></script>
