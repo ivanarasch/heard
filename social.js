@@ -76,10 +76,7 @@ const shown = () => state.albums.filter((a) => !a.hidden);
 // The arrangement lists album ids, so albums kept private have to come out of it too.
 function publicLayouts() {
   const ids = new Set(shown().map((a) => a.id));
-  if (state.layouts.order) return { order: state.layouts.order.filter((id) => ids.has(id)) };
-  return Object.fromEntries(Object.entries(state.layouts).map(([mode, l]) => [mode, { u: l.u,
-    spots: Object.fromEntries(Object.entries(l.spots).filter(([id]) => ids.has(id))),
-    packed: l.packed.split(",").filter((p) => ids.has(p.slice(0, p.lastIndexOf(":")))).join() }]));
+  return state.layouts.order ? { order: state.layouts.order.filter((id) => ids.has(id)) } : {};
 }
 
 // Combines two versions of a log. Nothing logged in either one is lost.
@@ -98,7 +95,7 @@ function combine(base, extra) {
   out.dismissed = [...new Set([...out.dismissed, ...extra.dismissed])];
   // If two devices disagree, the more private choice wins.
   out.share = out.share && extra.share ? Object.fromEntries(Object.keys(out.share).map((k) => [k, out.share[k] && extra.share[k]])) : out.share || extra.share;
-  out.layouts = out.layouts.order ? out.layouts : extra.layouts.order ? extra.layouts : { ...extra.layouts, ...out.layouts };
+  if (!out.layouts.order) out.layouts = extra.layouts;
   if (!out.profile.name) out.profile = extra.profile;
   return out;
 }
@@ -487,8 +484,8 @@ function personPage(username) {
 
 function theirWall(them, person) {
   const wall = h("div", { class: "their-wall" }), set = new Map();
-  const albums = inOrder(them.albums, them.layouts);
-  for (const { a, r } of albums) {
+  for (const a of them.albums) {
+    const r = rating(a);
     const el = h("button", { class: "tile", type: "button", "aria-label": `${a.title} by ${a.artist || "unknown artist"}, ${r == null ? "not rated" : "rated " + r}`, onclick: () => openTheirs(a, person) }, cover(a, 500));
     if (undecided(a)) el.classList.add("undecided");
     el.album = a;
@@ -499,9 +496,10 @@ function theirWall(them, person) {
     const W = wall.clientWidth;
     if (!W || W === width) return;
     width = W;
-    const { height, spots } = arrange(albums.map((x) => span(x.r)), W, Math.max(360, innerHeight - 200));
+    if (!them.albums.length) return;
+    const { albums, height, spots } = hang(them.albums, them.layouts.order, W, Math.max(360, innerHeight - 200));
     wall.style.height = height + "px";
-    albums.forEach(({ a, r }, i) => { const el = set.get(a.id); place(el, spots[i]); el.spot = spots[i]; el.style.zIndex = el.rest = 14 - span(r); });
+    albums.forEach(({ a, r }, i) => { const el = set.get(a.id); wall.append(el); place(el, spots[i]); el.spot = spots[i]; el.style.zIndex = el.rest = 14 - span(r); });
   }).observe(wall);
   dockZoom(wall, set);
   return wall;

@@ -76,21 +76,10 @@ function clean(raw) {
   return { version: 1, albums, dismissed: Array.isArray(raw.dismissed) ? raw.dismissed.map(String) : [], profile, layouts: cleanLayouts(raw.layouts, albums), share: cleanShare(raw.share) };
 }
 
-// order: album ids as they hang on the wall. wide and narrow are arrangements from before there was an order:
-// spots holds each cover's centre, and inOrder() reads an order out of them.
+// order: album ids as they hang on the wall, once someone has moved one. Without it the wall arranges itself.
 function cleanLayouts(raw, albums) {
-  const out = {}, ids = new Set(albums.map((a) => a.id));
-  if (Array.isArray(raw?.order)) return { order: [...new Set(raw.order)].filter((id) => ids.has(id)) };
-  for (const mode of ["wide", "narrow"]) {
-    const l = raw?.[mode];
-    if (!l || !(l.u > .005 && l.u < .1) || !l.spots) continue;
-    out[mode] = { u: l.u, spots: {}, packed: typeof l.packed === "string" ? l.packed : "" };
-    for (const { id } of albums) {
-      const p = l.spots[id];
-      if (Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1])) out[mode].spots[id] = [p[0], p[1]];
-    }
-  }
-  return out;
+  const ids = new Set(albums.map((a) => a.id));
+  return Array.isArray(raw?.order) ? { order: [...new Set(raw.order)].filter((id) => ids.has(id)) } : {};
 }
 
 function save() {
@@ -273,42 +262,71 @@ function pack(sizes, cols) {
   });
 }
 
-// How many squares across. Tries a few widths and keeps the one with the least white space. It depends on the sizes
-// and not on their order, so moving a cover never rescales the wall.
+// The automatic wall. Goes to the topmost, leftmost gap each time and picks the size that suits it, while using
+// up big and small covers at an even pace so they stay mixed all the way down. taste weighs those wishes.
+function weave(sizes, cols, [even, exact, sliver, flush, step]) {
+  const left = Array(MAX + 1).fill(0), top = Array(cols).fill(0), out = [];
+  for (const s of sizes) left[s]++;
+  const total = [...left];
+  while (out.length < sizes.length) {
+    const y = Math.min(...top), x = top.indexOf(y);
+    let w = 1;
+    while (x + w < cols && top[x + w] === y) w++;
+    const before = x ? top[x - 1] : Infinity, after = x + w < cols ? top[x + w] : Infinity;
+    const jog = (edge, s) => (edge === y + s ? flush : Math.abs(edge - y - s) < 3 ? -step : 0); // line up with the neighbour, or miss it by plenty
+    let best = 0, most = -Infinity;
+    for (let s = Math.min(MAX, w); s; s--) {
+      if (!left[s]) continue;
+      const rest = w - s;
+      const score = even * left[s] / total[s] + (rest ? (rest < 3 ? -sliver : 0) : exact + jog(after, s)) + jog(before, s);
+      if (score > most) { most = score; best = s; }
+    }
+    if (!best) { top.fill(Math.min(before, after), x, x + w); continue; } // nothing left is small enough
+    top.fill(y + best, x, x + best);
+    left[best]--;
+    out.push({ x, y, s: best });
+  }
+  return out;
+}
+const TASTES = [1, 2, 4].flatMap((a) => [.3, .8].flatMap((b) => [.6, 1.5].flatMap((c) => [.2, .6].flatMap((d) => [.2, .6].map((e) => [a, b, c, d, e])))));
+
+// Tries different widths and tastes and keeps the wall with the least white space. It depends on the sizes and not
+// on their order, so moving a cover never rescales the wall.
 let lastGrid = {};
 function gridFor(sizes, W, H) {
-  const sorted = [...sizes].sort((a, b) => b - a), key = [W, H, sorted].join();
+  const key = [W, H, [...sizes].sort((a, b) => b - a)].join();
   if (lastGrid.key === key) return lastGrid.grid;
-  const area = sizes.reduce((n, s) => n + s * s, 0), biggest = sorted[0], min = W < 720 ? 25 : 28;
+  const area = sizes.reduce((n, s) => n + s * s, 0), biggest = Math.max(...sizes), min = W < 720 ? 25 : 28;
   const unit = Math.max(1, Math.min(Math.max(min, Math.min(Math.sqrt((W * H * .95) / area), 68)), W / MAX));
   const most = Math.max(biggest, Math.floor(W / unit)), ideal = Math.sqrt((area * W) / H), fills = ideal >= most * .85;
   const from = Math.max(biggest, Math.floor(fills ? most * .88 : ideal)), to = Math.max(from, fills ? Math.ceil(most * 1.12) : Math.min(most, Math.ceil(ideal * 1.3)));
-  let cols = from, least = Infinity;
-  for (let c = from; c <= to; c++) {
-    const white = 1 - area / (c * Math.max(...pack(sorted, c).map((p) => p.y + p.s)));
-    if (white < least - .001) { least = white; cols = c; }
+  let grid, least = Infinity;
+  for (let cols = from; cols <= to; cols++) for (const taste of TASTES) {
+    const spots = weave(sizes, cols, taste), white = 1 - area / (cols * Math.max(...spots.map((p) => p.y + p.s)));
+    if (white < least - .0005) { least = white; grid = { cols, spots, unit: fills ? W / cols : Math.min(unit, W / cols) }; }
   }
-  const grid = { cols, unit: fills ? W / cols : Math.min(unit, W / cols) };
   lastGrid = { key, grid };
   return grid;
 }
 
-function arrange(sizes, W, H) {
-  const { cols, unit } = gridFor(sizes, W, H), spots = pack(sizes, cols);
+// Where every album hangs: { albums, spots, height }, with albums in wall order. That is the order someone dragged
+// them into, or else whatever fits together best, with the best loved nearer the top.
+function hang(list, order, W, H) {
+  let albums = list.map((a) => ({ a, r: rating(a) })).sort((x, y) => y.r - x.r);
+  const { cols, unit, spots: woven } = gridFor(albums.map((x) => span(x.r)), W, H);
+  let spots = woven;
+  if (order) { albums = inOrder(albums, order); spots = pack(albums.map((x) => span(x.r)), cols); }
+  else {
+    const queues = {};
+    for (const it of albums) (queues[span(it.r)] ||= []).push(it);
+    albums = woven.map((p) => queues[p.s].shift());
+  }
   const dx = (W - Math.max(...spots.map((p) => p.x + p.s)) * unit) / 2;
-  return { height: Math.max(...spots.map((p) => p.y + p.s)) * unit, spots: spots.map((p) => ({ left: dx + p.x * unit, top: p.y * unit, size: p.s * unit })) };
+  return { albums, height: Math.max(...spots.map((p) => p.y + p.s)) * unit, spots: spots.map((p) => ({ left: dx + p.x * unit, top: p.y * unit, size: p.s * unit })) };
 }
 
-// Puts albums in wall order: the order someone dragged them into, or else the best loved first.
-// Walls arranged before there was an order are read from top to bottom.
-function inOrder(list, layouts) {
-  const albums = list.map((a) => ({ a, r: rating(a) })).sort((x, y) => y.r - x.r);
-  const old = layouts.wide || layouts.narrow;
-  const order = layouts.order || (old && Object.entries(old.spots).map(([id, [x, y]]) => {
-    const it = albums.find(({ a }) => a.id === id), half = it ? span(it.r) : 0; // old squares were half as big, so this is half a side
-    return { id, x: x - half, y: y - half };
-  }).sort((p, q) => p.y - q.y || p.x - q.x).map((p) => p.id));
-  if (!order) return albums;
+// albums arrive best loved first
+function inOrder(albums, order) {
   const at = new Map(order.map((id, i) => [id, i]));
   const out = albums.filter(({ a }) => at.has(a.id)).sort((p, q) => at.get(p.a.id) - at.get(q.a.id));
   for (const it of albums) if (!at.has(it.a.id)) { // logged since: goes ahead of the first album rated lower
@@ -317,6 +335,7 @@ function inOrder(list, layouts) {
   }
   return out;
 }
+const wallOrder = () => hang(state.albums, state.layouts.order, $("#wall").clientWidth, wallRoom()).albums.map(({ a }) => a.id);
 
 const tiles = new Map();
 const place = (el, p) => Object.assign(el.style, { left: p.left + "px", top: p.top + "px", width: p.size + "px", height: p.size + "px" });
@@ -350,13 +369,12 @@ function drawWall(still = false) {
   $("#empty").replaceChildren();
   drawStack();
 
-  const albums = inOrder(shownAlbums(), state.layouts);
-  const W = wall.clientWidth, H = wallRoom();
-  const kept = new Set(albums.map(({ a }) => a.id));
+  const found = shownAlbums(), W = wall.clientWidth, H = wallRoom();
+  const kept = new Set(found.map((a) => a.id));
   for (const [id, el] of tiles) { el.hidden = !kept.has(id); if (el.hidden) { el.spot = null; el.style.transform = ""; } }
-  if (!albums.length) { wall.style.height = "0px"; wall.style.marginTop = ""; $("#tidy").hidden = true; return; }
-  const { height, spots } = arrange(albums.map((x) => span(x.r)), W, H);
-  $("#tidy").hidden = !!query || !Object.keys(state.layouts).length;
+  if (!found.length) { wall.style.height = "0px"; wall.style.marginTop = ""; $("#tidy").hidden = true; return; }
+  const { albums, height, spots } = hang(found, state.layouts.order, W, H);
+  $("#tidy").hidden = !!query || !state.layouts.order;
   wall.classList.toggle("still", still);
   wall.style.height = Math.max(height, 0) + "px";
   const before = wall.getBoundingClientRect().top;
@@ -569,7 +587,7 @@ let drag = null, press = null, dropped = false;
 function startDrag() {
   const { el, x, y } = press, wall = $("#wall"), box = wall.getBoundingClientRect();
   drag = { el, x: press.nowX, y: press.nowY, offX: x - box.left - el.spot.left, offY: y - box.top - el.spot.top,
-    order: inOrder(state.albums, state.layouts).map(({ a }) => a.id), stillX: x, stillY: y, stillAt: 0, previewed: true };
+    order: wallOrder(), stillX: x, stillY: y, stillAt: 0, previewed: true };
   press = null;
   glide = null; clearTimeout(restTimer); peek(null);
   zoomOut();
@@ -603,7 +621,7 @@ function takePlace() {
   const i = over ? drag.order.indexOf(over.dataset.id) : others.every(({ spot: t }) => y > t.top + t.size) ? drag.order.length - 1 : -1;
   if (i < 0) return;
   drag.order = moveTo(drag.order, el.dataset.id, i);
-  const { spots } = arrange(drag.order.map((id) => span(rating(byId(id)))), wall.clientWidth, wallRoom());
+  const { spots } = hang(state.albums, drag.order, wall.clientWidth, wallRoom());
   drag.order.forEach((id, k) => { const t = tiles.get(id); if (t !== el) { t.spot = spots[k]; place(t, t.spot); } });
 }
 
@@ -653,13 +671,13 @@ $("#wall").addEventListener("keydown", (e) => {
   const by = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[e.key], el = e.target.closest(".tile");
   if (!by || !e.shiftKey || !el || query) return;
   e.preventDefault();
-  const order = inOrder(state.albums, state.layouts).map(({ a }) => a.id), i = order.indexOf(el.dataset.id);
+  const order = wallOrder(), i = order.indexOf(el.dataset.id);
   keepOrder(moveTo(order, el.dataset.id, clamp(i + by, 0, order.length - 1)));
   el.focus();
   zoomToTile(el);
 });
 $("#tidy").addEventListener("click", () => {
-  if (!confirm("Put the covers in order of rating, biggest first? Your own order will be lost.")) return;
+  if (!confirm("Arrange the covers automatically, so they fit together best? Your own order will be lost.")) return;
   state.layouts = {};
   save(); drawWall();
 });
