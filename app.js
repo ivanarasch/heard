@@ -589,8 +589,11 @@ function touchZoom(wall, set) {
   });
   wall.addEventListener("pointermove", (e) => {
     if (!glide || glide.wall !== wall || e.pointerId !== glide.id || drag) return;
-    if (!glide.on && Math.hypot(e.clientX - glide.x, e.clientY - glide.y) < 6) return;
-    if (!glide.on) { glide.on = true; try { localStorage.setItem(SLID, "1"); } catch { /* the tip may show again */ } }
+    if (!glide.on) {
+      const across = Math.abs(e.clientX - glide.x), down = Math.abs(e.clientY - glide.y);
+      if (Math.hypot(across, down) < 8) return;
+      if (across < down * 1.5) { glide = null; rest(350); return; } // not clearly sideways: leave it to scrolling
+      glide.on = true; try { localStorage.setItem(SLID, "1"); } catch { /* the tip may show again */ } }
     const [x, y] = at(e), el = under(x, y);
     lens(wall, set, x, y);
     if (el && el !== glide.el) { glide.el = el; peek(el); navigator.vibrate?.(4); }
@@ -751,7 +754,7 @@ $("#wall").addEventListener("pointerdown", (e) => {
   const el = e.target.closest(".tile");
   if (!el || e.button || drag || !e.isPrimary || query) return; // no rearranging search results
   press = { el, id: e.pointerId, x: e.clientX, y: e.clientY, nowX: e.clientX, nowY: e.clientY, touch: e.pointerType === "touch" };
-  if (press.touch) press.timer = setTimeout(() => { if (press) { navigator.vibrate?.(15); startDrag(); } }, 350);
+  if (press.touch) press.timer = setTimeout(() => { if (press) { navigator.vibrate?.(15); startDrag(); } }, 500);
 });
 addEventListener("pointermove", (e) => {
   if (drag) { if (e.isPrimary) { drag.x = e.clientX; drag.y = e.clientY; } return; }
