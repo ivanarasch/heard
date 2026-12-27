@@ -76,6 +76,7 @@ const shown = () => state.albums.filter((a) => !a.hidden);
 // The arrangement lists album ids, so albums kept private have to come out of it too.
 function publicLayouts() {
   const ids = new Set(shown().map((a) => a.id));
+  if (state.layouts.order) return { order: state.layouts.order.filter((id) => ids.has(id)) };
   return Object.fromEntries(Object.entries(state.layouts).map(([mode, l]) => [mode, { u: l.u,
     spots: Object.fromEntries(Object.entries(l.spots).filter(([id]) => ids.has(id))),
     packed: l.packed.split(",").filter((p) => ids.has(p.slice(0, p.lastIndexOf(":")))).join() }]));
@@ -97,7 +98,7 @@ function combine(base, extra) {
   out.dismissed = [...new Set([...out.dismissed, ...extra.dismissed])];
   // If two devices disagree, the more private choice wins.
   out.share = out.share && extra.share ? Object.fromEntries(Object.keys(out.share).map((k) => [k, out.share[k] && extra.share[k]])) : out.share || extra.share;
-  out.layouts = { ...extra.layouts, ...out.layouts };
+  out.layouts = out.layouts.order ? out.layouts : extra.layouts.order ? extra.layouts : { ...extra.layouts, ...out.layouts };
   if (!out.profile.name) out.profile = extra.profile;
   return out;
 }
@@ -486,7 +487,7 @@ function personPage(username) {
 
 function theirWall(them, person) {
   const wall = h("div", { class: "their-wall" }), set = new Map();
-  const albums = them.albums.map((a) => ({ a, r: rating(a) })).sort((x, y) => y.r - x.r);
+  const albums = inOrder(them.albums, them.layouts);
   for (const { a, r } of albums) {
     const el = h("button", { class: "tile", type: "button", "aria-label": `${a.title} by ${a.artist || "unknown artist"}, ${r == null ? "not rated" : "rated " + r}`, onclick: () => openTheirs(a, person) }, cover(a, 500));
     if (undecided(a)) el.classList.add("undecided");
@@ -498,8 +499,7 @@ function theirWall(them, person) {
     const W = wall.clientWidth;
     if (!W || W === width) return;
     width = W;
-    const layout = them.layouts[layoutMode(W)];
-    const { height, spots } = layout ? arrangeByHand(albums, layout, W, false) : arrange(albums.map((x) => span(x.r)), W, Math.max(360, innerHeight - 200));
+    const { height, spots } = arrange(albums.map((x) => span(x.r)), W, Math.max(360, innerHeight - 200));
     wall.style.height = height + "px";
     albums.forEach(({ a, r }, i) => { const el = set.get(a.id); place(el, spots[i]); el.spot = spots[i]; el.style.zIndex = el.rest = 14 - span(r); });
   }).observe(wall);

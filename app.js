@@ -76,10 +76,11 @@ function clean(raw) {
   return { version: 1, albums, dismissed: Array.isArray(raw.dismissed) ? raw.dismissed.map(String) : [], profile, layouts: cleanLayouts(raw.layouts, albums), share: cleanShare(raw.share) };
 }
 
-// Hand-made arrangements, one for wide screens and one for phones. u is the grid unit as a share of
-// the wall's width; spots holds each cover's centre in those units, so it all scales together.
+// order: album ids as they hang on the wall. wide and narrow are arrangements from before there was an order:
+// spots holds each cover's centre, and inOrder() reads an order out of them.
 function cleanLayouts(raw, albums) {
-  const out = {};
+  const out = {}, ids = new Set(albums.map((a) => a.id));
+  if (Array.isArray(raw?.order)) return { order: [...new Set(raw.order)].filter((id) => ids.has(id)) };
   for (const mode of ["wide", "narrow"]) {
     const l = raw?.[mode];
     if (!l || !(l.u > .005 && l.u < .1) || !l.spots) continue;
@@ -252,156 +253,73 @@ applyLook();
 
 /* ---------- the wall ---------- */
 
-// Side length in grid units: a 1 is 2 units, a 10 is 13.
-const MAX = 13;
+// Side length in grid squares: a 1 is 1 square, a 10 is 7. Whole squares, so small covers fit exactly into gaps.
+const MAX = 7;
 // Unrated albums get a modest fixed size.
-const span = (r) => r == null ? 5 : Math.round(2 + 11 * ((r - 1) / 9) ** 1.2);
+const span = (r) => r == null ? 3 : Math.round(1 + 6 * ((r - 1) / 9) ** 1.2);
 
-// Biggest first. Each cover takes the free spot closest to the centre, or on narrow
-// screens (no room either side of a big cover) the highest free spot.
-function pack(sizes, cols, aspect, fromTop) {
-  const area = sizes.reduce((n, s) => n + s * s, 0);
-  const rows = Math.ceil((area / cols) * 2.5 + MAX * 4);
-  const taken = new Uint8Array(cols * rows), cx = cols / 2, cy = rows / 2, out = [];
-  const free = (x, y, s) => {
-    if (taken[y * cols + x] || taken[(y + s - 1) * cols + x + s - 1]) return false;
-    for (let j = y; j < y + s; j++) for (let i = x; i < x + s; i++) if (taken[j * cols + i]) return false;
-    return true;
-  };
-  for (const s of sizes) {
-    let best = null, bd = Infinity;
-    for (let y = 0; y <= rows - s; y++) for (let x = 0; x <= cols - s; x++) {
-      const d = fromTop ? y * cols + x : ((x + s / 2 - cx) / aspect) ** 2 + (y + s / 2 - cy) ** 2;
-      if (d < bd && free(x, y, s)) { bd = d; best = { x, y, s }; }
+// Takes covers in order. Each goes in the highest free place, then the furthest left, so later small ones fill the gaps.
+function pack(sizes, cols) {
+  const rows = [], row = (y) => (rows[y] ||= new Uint8Array(cols));
+  let full = 0; // every row above this one has no space left
+  const free = (x, y, s) => { for (let j = y; j < y + s; j++) for (let i = x; i < x + s; i++) if (row(j)[i]) return false; return true; };
+  return sizes.map((s) => {
+    for (let y = full; ; y++) for (let x = 0; x <= cols - s; x++) {
+      if (!free(x, y, s)) continue;
+      for (let j = y; j < y + s; j++) row(j).fill(1, x, x + s);
+      while (row(full).every(Boolean)) full++;
+      return { x, y, s };
     }
-    for (let j = best.y; j < best.y + s; j++) taken.fill(1, j * cols + best.x, j * cols + best.x + s);
-    out.push(best);
+  });
+}
+
+// How many squares across. Tries a few widths and keeps the one with the least white space. It depends on the sizes
+// and not on their order, so moving a cover never rescales the wall.
+let lastGrid = {};
+function gridFor(sizes, W, H) {
+  const sorted = [...sizes].sort((a, b) => b - a), key = [W, H, sorted].join();
+  if (lastGrid.key === key) return lastGrid.grid;
+  const area = sizes.reduce((n, s) => n + s * s, 0), biggest = sorted[0], min = W < 720 ? 25 : 28;
+  const unit = Math.max(1, Math.min(Math.max(min, Math.min(Math.sqrt((W * H * .95) / area), 68)), W / MAX));
+  const most = Math.max(biggest, Math.floor(W / unit)), ideal = Math.sqrt((area * W) / H), fills = ideal >= most * .85;
+  const from = Math.max(biggest, Math.floor(fills ? most * .88 : ideal)), to = Math.max(from, fills ? Math.ceil(most * 1.12) : Math.min(most, Math.ceil(ideal * 1.3)));
+  let cols = from, least = Infinity;
+  for (let c = from; c <= to; c++) {
+    const white = 1 - area / (c * Math.max(...pack(sorted, c).map((p) => p.y + p.s)));
+    if (white < least - .001) { least = white; cols = c; }
   }
-  return out;
+  const grid = { cols, unit: fills ? W / cols : Math.min(unit, W / cols) };
+  lastGrid = { key, grid };
+  return grid;
 }
 
 function arrange(sizes, W, H) {
-  const area = sizes.reduce((n, s) => n + s * s, 0);
-  const min = W < 720 ? 13 : 18;
-  const u = clamp(Math.sqrt((W * H * .7) / Math.max(area, 1)), min, Math.min(W / MAX, H / MAX, 34));
-  const unit = Math.max(u, Math.min(min, W / MAX));
-  const cols = Math.max(MAX, Math.floor(W / unit));
-  const spots = pack(sizes, cols, clamp(W / H, .6, 2), W < 720);
-  const top = Math.min(...spots.map((p) => p.y)), bottom = Math.max(...spots.map((p) => p.y + p.s));
-  const left = Math.min(...spots.map((p) => p.x)), right = Math.max(...spots.map((p) => p.x + p.s));
-  const dx = (W - (right - left) * unit) / 2;
-  return { height: (bottom - top) * unit, spots: spots.map((p) => ({ left: dx + (p.x - left) * unit, top: (p.y - top) * unit, size: p.s * unit })) };
+  const { cols, unit } = gridFor(sizes, W, H), spots = pack(sizes, cols);
+  const dx = (W - Math.max(...spots.map((p) => p.x + p.s)) * unit) / 2;
+  return { height: Math.max(...spots.map((p) => p.y + p.s)) * unit, spots: spots.map((p) => ({ left: dx + p.x * unit, top: p.y * unit, size: p.s * unit })) };
 }
 
-const tiles = new Map();
-const layoutMode = (W) => (W < 720 ? "narrow" : "wide");
-const place = (el, p) => Object.assign(el.style, { left: p.left + "px", top: p.top + "px", width: p.size + "px", height: p.size + "px" });
-
-// Rects are { x, y, s }. Touching is fine; overlapping by more than a hair is not.
-const hits = (a, b, eps) => a.x < b.x + b.s - eps && b.x < a.x + a.s - eps && a.y < b.y + b.s - eps && b.y < a.y + a.s - eps;
-
-// The free position closest to where a cover already is. It always lies against some other cover's edge.
-// Looks close by first: only covers within reach can block or bound a move that short.
-function nearestGap(me, all, width, eps) {
-  for (const reach of [me.s, me.s * 3, me.s * 9]) {
-    const close = all.filter((o) => hits({ x: me.x - reach, y: me.y - reach, s: me.s + reach * 2 }, o, 0));
-    const spot = gapAmong(me, close, width, eps, reach ** 2);
-    if (spot) return spot;
+// Puts albums in wall order: the order someone dragged them into, or else the best loved first.
+// Walls arranged before there was an order are read from top to bottom.
+function inOrder(list, layouts) {
+  const albums = list.map((a) => ({ a, r: rating(a) })).sort((x, y) => y.r - x.r);
+  const old = layouts.wide || layouts.narrow;
+  const order = layouts.order || (old && Object.entries(old.spots).map(([id, [x, y]]) => {
+    const it = albums.find(({ a }) => a.id === id), half = it ? span(it.r) : 0; // old squares were half as big, so this is half a side
+    return { id, x: x - half, y: y - half };
+  }).sort((p, q) => p.y - q.y || p.x - q.x).map((p) => p.id));
+  if (!order) return albums;
+  const at = new Map(order.map((id, i) => [id, i]));
+  const out = albums.filter(({ a }) => at.has(a.id)).sort((p, q) => at.get(p.a.id) - at.get(q.a.id));
+  for (const it of albums) if (!at.has(it.a.id)) { // logged since: goes ahead of the first album rated lower
+    const i = out.findIndex((o) => (o.r ?? 0) < (it.r ?? 0));
+    out.splice(i < 0 ? out.length : i, 0, it);
   }
-  return gapAmong(me, all, width, eps, Infinity);
-}
-function gapAmong(me, others, width, eps, bd) {
-  const near = (home, list, max) => [...new Set([home, ...list])].filter((v) => v >= 0 && v <= max).sort((a, b) => Math.abs(a - home) - Math.abs(b - home));
-  const xs = near(me.x, others.flatMap((o) => [o.x - me.s, o.x + o.s, o.x, o.x + o.s - me.s]), width - me.s + 1e-6);
-  const ys = near(me.y, others.flatMap((o) => [o.y - me.s, o.y + o.s, o.y, o.y + o.s - me.s]), Infinity);
-  let best = null;
-  for (const x of xs) {
-    const dx = (x - me.x) ** 2;
-    if (dx >= bd) break;
-    for (const y of ys) {
-      const d = dx + (y - me.y) ** 2;
-      if (d >= bd) break;
-      if (!others.some((o) => hits({ x, y, s: me.s }, o, eps))) { bd = d; best = { x, y, s: me.s }; }
-    }
-  }
-  return best;
-}
-
-// Keeps one cover still and works outwards from it, nudging each cover that is in the way.
-function makeRoom(rects, held, width) {
-  const eps = width * .0004, mid = (t) => [t.x + t.s / 2, t.y + t.s / 2], [hx, hy] = mid(rects[held]);
-  const away = (t) => { const [x, y] = mid(t); return Math.hypot(x - hx, y - hy) - t.s / 2; };
-  const out = [...rects], settled = [rects[held]];
-  rects.map((_, i) => i).filter((i) => i !== held).sort((a, b) => away(rects[a]) - away(rects[b])).forEach((i) => {
-    if (settled.some((o) => hits(rects[i], o, eps))) out[i] = nearestGap(rects[i], settled, width, eps);
-    settled.push(out[i]);
-  });
   return out;
 }
 
-// Makes room for the held cover, then pulls everything towards the middle until it all touches.
-// Covers only ever slide closer to the centre, so your arrangement keeps its shape.
-function cluster(rects, held, width) {
-  const eps = width * .0004, all = makeRoom(rects, Math.max(0, held), width).map((t) => ({ ...t }));
-  const rest = all.length > 1 && held >= 0 ? all.filter((_, i) => i !== held) : all;
-  const mass = rest.reduce((n, t) => n + t.s ** 2, 0);
-  const to = { x: width / 2, y: rest.reduce((n, t) => n + (t.y + t.s / 2) * t.s ** 2, 0) / mass };
-  const far = (t) => Math.hypot(t.x + t.s / 2 - to.x, t.y + t.s / 2 - to.y);
-  for (let pass = 0, moved = true; moved && pass < 60; pass++) {
-    moved = false;
-    for (const t of [...all].sort((a, b) => far(a) - far(b))) for (const [k, side] of [["y", "x"], ["x", "y"]]) {
-      const gap = to[k] - t[k] - t.s / 2;
-      let room = Math.abs(gap);
-      for (const o of all) {
-        if (o === t || t[side] >= o[side] + o.s - eps || o[side] >= t[side] + t.s - eps) continue;
-        const between = gap > 0 ? o[k] - t[k] - t.s : t[k] - o[k] - o.s;
-        if (between > -t.s / 2 - o.s / 2) room = Math.min(room, Math.max(0, between));
-      }
-      if (room > eps) { t[k] += Math.sign(gap) * room; moved = true; }
-    }
-  }
-  const top = Math.min(...all.map((t) => t.y));
-  for (const t of all) t.y -= top;
-  return all;
-}
-let anchor = null; // id of the cover that just moved or changed size, so the others give way to it
-
-// Covers go where they were put. Albums logged since then take the nearest gap.
-function arrangeByHand(albums, layout, W, own = true) {
-  const unit = layout.u * W, cols = Math.floor(1 / layout.u + .001), taken = [];
-  const known = albums.filter(({ a }) => layout.spots[a.id]);
-  const width = 1 / layout.u;
-  for (const { a, r } of known) {
-    const [x, y] = layout.spots[a.id], s = span(r);
-    taken.push({ x: clamp(x - s / 2, 0, Math.max(0, width - s)), y: Math.max(0, y - s / 2), s });
-  }
-  const bottom = () => taken.reduce((n, t) => Math.max(n, t.y + t.s), 0);
-  for (const { a, r } of albums) {
-    if (layout.spots[a.id]) continue;
-    const s = span(r), end = Math.ceil(bottom()), cx = cols / 2, cy = end / 2;
-    let best = { x: 0, y: end }, bd = Infinity;
-    for (let y = 0; y <= end; y++) for (let x = 0; x <= cols - s; x++) {
-      const d = (x + s / 2 - cx) ** 2 + (y + s / 2 - cy) ** 2;
-      if (d < bd && !taken.some((t) => x < t.x + t.s - .05 && t.x < x + s - .05 && y < t.y + t.s - .05 && t.y < y + s - .05)) { bd = d; best = { x, y }; }
-    }
-    taken.push({ ...best, s });
-    known.push({ a, r });
-  }
-  // Close up again whenever a cover was moved, added, removed or resized.
-  const packed = albums.map(({ a, r }) => a.id + ":" + span(r)).sort().join();
-  if (layout.packed !== packed) {
-    layout.spots = {};
-    cluster(taken, known.findIndex(({ a }) => a.id === anchor), width).forEach((t, i) => { layout.spots[known[i].a.id] = [t.x + t.s / 2, t.y + t.s / 2]; });
-    layout.packed = packed;
-    if (own) save();
-  }
-  if (own) anchor = null;
-  const spots = albums.map(({ a, r }) => {
-    const [x, y] = layout.spots[a.id], size = span(r) * unit;
-    return { left: clamp(x * unit - size / 2, 0, Math.max(0, W - size)), top: Math.max(0, y * unit - size / 2), size };
-  });
-  return { spots, height: Math.max(...spots.map((p) => p.top + p.size)) };
-}
+const tiles = new Map();
+const place = (el, p) => Object.assign(el.style, { left: p.left + "px", top: p.top + "px", width: p.size + "px", height: p.size + "px" });
 
 /* Searching the wall: only the matching covers stay, closed up together. The saved arrangement isn't touched. */
 let query = "";
@@ -432,16 +350,13 @@ function drawWall(still = false) {
   $("#empty").replaceChildren();
   drawStack();
 
-  const albums = shownAlbums().map((a) => ({ a, r: rating(a) })).sort((x, y) => y.r - x.r);
+  const albums = inOrder(shownAlbums(), state.layouts);
   const W = wall.clientWidth, H = wallRoom();
   const kept = new Set(albums.map(({ a }) => a.id));
   for (const [id, el] of tiles) { el.hidden = !kept.has(id); if (el.hidden) { el.spot = null; el.style.transform = ""; } }
   if (!albums.length) { wall.style.height = "0px"; wall.style.marginTop = ""; $("#tidy").hidden = true; return; }
-  const byHand = !query && state.layouts[layoutMode(W)];
-  let plan = null;
-  if (byHand) try { plan = arrangeByHand(albums, byHand, W); } catch (e) { console.error(e); } // never leave the wall blank
-  const { height, spots } = plan || arrange(albums.map((x) => span(x.r)), W, H);
-  $("#tidy").hidden = !byHand;
+  const { height, spots } = arrange(albums.map((x) => span(x.r)), W, H);
+  $("#tidy").hidden = !!query || !Object.keys(state.layouts).length;
   wall.classList.toggle("still", still);
   wall.style.height = Math.max(height, 0) + "px";
   const before = wall.getBoundingClientRect().top;
@@ -467,7 +382,7 @@ function drawWall(still = false) {
     el.dataset.id = a.id;
     el.album = a;
     el.classList.toggle("undecided", !!undecided(a));
-    wall.append(el); // keeps keyboard order the same as rating order
+    wall.append(el); // keeps keyboard order the same as wall order
   });
   // Moving a node cancels its transition, so settle at the old positions first, then move.
   wall.offsetWidth;
@@ -651,37 +566,10 @@ dockZoom($("#wall"), tiles);
 /* Dragging covers. A mouse drags after moving a little; a finger holds first, so swiping still scrolls. */
 let drag = null, press = null, dropped = false;
 
-// The first drag turns the automatic wall into one arranged by hand, exactly as it looks now.
-function takeOver() {
-  const wall = $("#wall"), W = wall.clientWidth, mode = layoutMode(W);
-  if (state.layouts[mode]) return state.layouts[mode];
-  const [any] = tiles, unit = any[1].spot.size / span(rating(byId(any[0]))), layout = { u: unit / W, spots: {}, packed: "" };
-  for (const [id, el] of tiles) {
-    layout.spots[id] = [(el.spot.left + el.spot.size / 2) / unit, (el.spot.top + el.spot.size / 2) / unit];
-  }
-  $("#tidy").hidden = false;
-  return (state.layouts[mode] = layout);
-}
-
-// Within a few pixels of a neighbour, line up with its edges.
-function snap(p, el, homes) {
-  const pull = 10, reach = 40;
-  let dx = pull, dy = pull;
-  for (const [t, o] of homes) {
-    if (t === el) continue;
-    const end = o.size - p.size;
-    if (p.top < o.top + o.size + reach && o.top < p.top + p.size + reach)
-      for (const x of [o.left, o.left + o.size, o.left - p.size, o.left + end]) if (Math.abs(x - p.left) < Math.abs(dx)) dx = x - p.left;
-    if (p.left < o.left + o.size + reach && o.left < p.left + p.size + reach)
-      for (const y of [o.top, o.top + o.size, o.top - p.size, o.top + end]) if (Math.abs(y - p.top) < Math.abs(dy)) dy = y - p.top;
-  }
-  return { ...p, left: p.left + (Math.abs(dx) < pull ? dx : 0), top: p.top + (Math.abs(dy) < pull ? dy : 0) };
-}
-
 function startDrag() {
-  const { el, x, y } = press, wall = $("#wall"), layout = takeOver(), box = wall.getBoundingClientRect();
-  drag = { el, layout, x: press.nowX, y: press.nowY, offX: x - box.left - el.spot.left, offY: y - box.top - el.spot.top,
-    homes: new Map([...tiles.values()].map((t) => [t, t.spot])), stillX: x, stillY: y, stillAt: 0, previewed: false };
+  const { el, x, y } = press, wall = $("#wall"), box = wall.getBoundingClientRect();
+  drag = { el, x: press.nowX, y: press.nowY, offX: x - box.left - el.spot.left, offY: y - box.top - el.spot.top,
+    order: inOrder(state.albums, state.layouts).map(({ a }) => a.id), stillX: x, stillY: y, stillAt: 0, previewed: true };
   press = null;
   glide = null; clearTimeout(restTimer); peek(null);
   zoomOut();
@@ -697,41 +585,30 @@ function dragStep() {
   const { el } = drag, wall = $("#wall"), edge = 60;
   if (drag.y > innerHeight - edge) scrollBy(0, 9); else if (drag.y < edge) scrollBy(0, -9);
   const box = wall.getBoundingClientRect(), size = el.spot.size;
-  const p = snap({ size, left: drag.x - box.left - drag.offX, top: drag.y - box.top - drag.offY }, el, drag.homes);
-  p.left = clamp(p.left, 0, Math.max(0, wall.clientWidth - size));
-  p.top = Math.max(-size, p.top);
-  el.spot = p; place(el, p);
-  // Once the cursor pauses, show the others making room.
+  el.spot = { size, left: clamp(drag.x - box.left - drag.offX, 0, Math.max(0, wall.clientWidth - size)), top: Math.max(-size, drag.y - box.top - drag.offY) };
+  place(el, el.spot);
+  // Once the cursor pauses over a place, the cover takes it and the others shift along by one.
   const now = performance.now();
   if (Math.hypot(drag.x - drag.stillX, drag.y - drag.stillY) > 4) { drag.stillX = drag.x; drag.stillY = drag.y; drag.stillAt = now; drag.previewed = false; }
-  else if (!drag.previewed && now - drag.stillAt > 110) { drag.previewed = true; previewRoom(); }
-  // Always leave empty wall below to drag into.
-  let bottom = 0;
-  for (const t of tiles.values()) bottom = Math.max(bottom, t.spot.top + t.spot.size);
-  wall.style.height = bottom + 260 + "px";
+  else if (!drag.previewed && now - drag.stillAt > 110) { drag.previewed = true; takePlace(); }
   requestAnimationFrame(dragStep);
 }
 
-function previewRoom() {
-  const all = [...drag.homes.keys()], at = (t) => (t === drag.el ? t.spot : drag.homes.get(t));
-  const low = Math.min(0, drag.el.spot.top), rects = all.map((t) => ({ x: at(t).left, y: at(t).top - low, s: at(t).size }));
-  const next = cluster(rects, all.indexOf(drag.el), $("#wall").clientWidth), height = Math.max(...next.map((q) => q.y + q.s));
-  // Where the closed-up wall will sit once dropped, seen from where the wall is now.
-  const H = wallRoom(), now = parseFloat(getComputedStyle($("#wall")).marginTop);
-  const shift = (H - height > 48 ? (H - height) / 2 : parseFloat(getComputedStyle($("#wall")).marginLeft) * (innerWidth <= 860 ? 1.5 : 1)) - now;
-  next.forEach((q, i) => {
-    if (all[i] === drag.el) return;
-    all[i].spot = { left: q.x, top: q.y + shift, size: q.s };
-    place(all[i], all[i].spot);
-  });
+const moveTo = (order, id, i) => { const out = order.filter((x) => x !== id); out.splice(i, 0, id); return out; };
+
+function takePlace() {
+  const wall = $("#wall"), box = wall.getBoundingClientRect(), x = drag.x - box.left, y = drag.y - box.top, { el } = drag;
+  const others = [...tiles.values()].filter((t) => t !== el);
+  const over = others.find(({ spot: t }) => x >= t.left && x < t.left + t.size && y >= t.top && y < t.top + t.size);
+  const i = over ? drag.order.indexOf(over.dataset.id) : others.every(({ spot: t }) => y > t.top + t.size) ? drag.order.length - 1 : -1;
+  if (i < 0) return;
+  drag.order = moveTo(drag.order, el.dataset.id, i);
+  const { spots } = arrange(drag.order.map((id) => span(rating(byId(id)))), wall.clientWidth, wallRoom());
+  drag.order.forEach((id, k) => { const t = tiles.get(id); if (t !== el) { t.spot = spots[k]; place(t, t.spot); } });
 }
 
-function keep(el, layout) {
-  anchor = el.dataset.id;
-  const unit = layout.u * $("#wall").clientWidth, { left, top, size } = el.spot;
-  layout.spots[el.dataset.id] = [(left + size / 2) / unit, (top + size / 2) / unit];
-  if (top < 0) for (const spot of Object.values(layout.spots)) spot[1] -= top / unit; // dropped above the top row: move everything down
-  layout.packed = "";
+function keepOrder(order) {
+  state.layouts = { order };
   save();
   drawWall();
 }
@@ -740,14 +617,15 @@ function endDrag() {
   clearTimeout(press?.timer);
   press = null;
   if (!drag) return;
-  const { el, layout } = drag;
+  if (!drag.previewed) takePlace(); // let go before the pause
+  const { el, order } = drag;
   drag = null;
   dropped = true;
   setTimeout(() => { dropped = false; }, 50);
   document.documentElement.classList.remove("dragging");
   el.classList.remove("held");
   el.style.transform = "";
-  keep(el, layout);
+  keepOrder(order);
 }
 
 $("#wall").addEventListener("pointerdown", (e) => {
@@ -770,20 +648,19 @@ addEventListener("touchmove", (e) => { if (drag) e.preventDefault(); }, { passiv
 $("#wall").addEventListener("contextmenu", (e) => { if (drag || press?.touch) e.preventDefault(); });
 $("#wall").addEventListener("dragstart", (e) => e.preventDefault());
 $("#wall").addEventListener("click", (e) => { if (dropped) { e.preventDefault(); e.stopPropagation(); } }, true);
-// Shift and an arrow key moves the focused cover.
+// Shift and an arrow key moves the focused cover one place along.
 $("#wall").addEventListener("keydown", (e) => {
-  const by = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key], el = e.target.closest(".tile");
+  const by = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[e.key], el = e.target.closest(".tile");
   if (!by || !e.shiftKey || !el || query) return;
   e.preventDefault();
-  const layout = takeOver(), W = $("#wall").clientWidth, step = layout.u * W;
-  el.spot = { ...el.spot, left: clamp(el.spot.left + by[0] * step, 0, W - el.spot.size), top: el.spot.top + by[1] * step };
-  keep(el, layout);
+  const order = inOrder(state.albums, state.layouts).map(({ a }) => a.id), i = order.indexOf(el.dataset.id);
+  keepOrder(moveTo(order, el.dataset.id, clamp(i + by, 0, order.length - 1)));
   el.focus();
   zoomToTile(el);
 });
 $("#tidy").addEventListener("click", () => {
-  if (!confirm("Put every cover back in the automatic layout? Your own arrangement will be lost.")) return;
-  delete state.layouts[layoutMode($("#wall").clientWidth)];
+  if (!confirm("Put the covers in order of rating, biggest first? Your own order will be lost.")) return;
+  state.layouts = {};
   save(); drawWall();
 });
 
@@ -1265,7 +1142,6 @@ function openLog(album, listen = null, remembering = false) {
     const target = byId(album.id) || { ...album, listens: [], heardBefore: before };
     if (!byId(album.id)) state.albums.push(target);
     target.review = review.value;
-    anchor = target.id;
     const told = (target.recs || []).map((n) => n.toLowerCase());
     target.recs = names(recs.value);
     const fresh = target.recs.filter((n) => !told.includes(n.toLowerCase()));
